@@ -25,6 +25,9 @@ Only the newest backup of each repo is kept. A new backup replaces the old one
 only once it has finished successfully, so a failed run or a repo that went
 down never leaves you without your last good copy.
 
+Backups after the first are quick: if nothing changed on the host, nothing is
+downloaded again (see [How updates work](#how-updates-work)).
+
 It can also watch your repos and post a Discord alert when one goes down
 (deleted, taken down by DMCA, disabled, made private, or the whole self-hosted
 server went offline), and again when it comes back.
@@ -83,27 +86,42 @@ yet, adding the first repo creates one next to the program.
 
 - **Add a repo**: paste a link from any git host (or `owner/repo` for GitHub)
   at the top and press Enter.
-- **Status** of every repo: Up, Down (not found / blocked / disabled), Moved, or
-  Not checked, with when it was last checked and when its status last changed.
+- **Status** of every repo: Up, Down (not found / blocked / disabled), Moved,
+  Server offline (a self-hosted server that stopped answering), or Not checked, with when it was last checked and when its status last changed.
   All repos are checked when the app opens.
 - **Last backup**: when it was taken, its size, and (click a row) how many
-  branches, tags, pull requests and releases it holds.
+  branches, tags, pull requests and releases it holds. If a later run found
+  nothing new, it also shows when the backup was last confirmed still current.
+  If the last attempt failed, the row says "⚠ last try failed" and keeps the
+  previous good backup; hover for the error.
+- **Progress**: while a repo is backing up, its row shows a progress bar for
+  each step (checking for changes, history, pull requests, releases) with
+  counts, download size and speed.
 - **Freeze**: tick a repo's Freeze box to keep its current backup exactly as it
   is. Frozen repos are still checked, and you still get a Discord alert if they
   go down, but they aren't backed up again until you untick it.
-- **Check** / **Back up** / **Open** / **Remove** buttons on each row. Removing
+- **Check** / **Back up** / **Open** / **Remove** buttons on each row, and
+  **📦 Export as one file** in the details panel, which saves the history as a
+  single `.bundle` file. Removing
   a repo keeps its backup files unless you tick "Also delete its backup files".
 - **Back up all now** checks every repo, then backs up the ones that are up
   and not frozen. Tick "Back up automatically" to repeat that every
   `[monitor] interval_secs` while the app is open.
-- The Activity panel at the bottom shows what happened.
+- The Activity panel at the bottom shows what happened. Long warnings are
+  shortened there; hover to read them in full.
+- **Log file**: everything the app does, including git's own error output and
+  details of any crash, goes to `gh-backup-gui.log` next to the program (or the
+  temp folder if that one isn't writable). The **Log file** button opens it.
+  It's capped at 5 MB, keeping one older copy. Send it along when reporting a problem.
+- git runs hidden in the background, so no console windows pop up on Windows.
 
 - **Settings** (top right): paste your GitHub token, tokens for other git hosts
   (under "Other git hosts", with a type picker and a Test button), and Discord bot token,
   channel ID and optional ping, with buttons that open the GitHub and Discord
   pages where you make them, add the bot to your server, and test that each
   one works. Also the backup folder, how often to check and back up, the
-  "check again before alerting" delay, and what the app does when it opens.
+  "check again before alerting" delay, how many downloads run at the same
+  time, and what the app does when it opens.
   Everything is saved to `gh-backup.toml`, so the command-line tool uses it too.
 
 ## Use
@@ -137,6 +155,28 @@ gh-backup export <backup folder> [--file out.bundle]   # history as one file
 gh-backup discord-test         # check the Discord bot can post
 gh-backup restore <backup folder> --to https://HOST/NEW_OWNER/NEW_REPO [--pr-branches] [--recreate-prs]
 ```
+
+## How updates work
+
+Each run first takes a quick survey of the host: branch and tag tips, the list
+of pull requests with when each last changed, the releases, and the repo's
+details. If all of that matches the last backup, nothing is downloaded; the
+backup is only marked as still current. If something changed:
+
+- **History**: the previous `repo.git` is reused and only new commits are fetched.
+- **Pull requests**: ones that haven't changed since the last backup are copied
+  from it; only new or updated ones are downloaded.
+- **Release files**: files that haven't changed are copied from the last backup.
+
+Copies are hard links where the disk allows, so unchanged files take no extra space.
+
+Downloads run in parallel: up to `[backup] parallel_downloads` requests at
+once (default 8, maximum 32; also in Settings as "Downloads at the same time").
+Lower it if a server starts refusing requests or rate-limiting you.
+
+Some servers fail to list a pull request's commits or diff (Forgejo can return
+an error 500 on very large ones). gh-backup then rebuilds them from the saved
+history and notes it with a short warning, so the backup still completes.
 
 ## Backup folder layout
 
