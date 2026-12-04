@@ -1,5 +1,7 @@
-//! Repo health monitor: asks the GitHub API whether each backed-up repo is
-//! still reachable and posts a Discord alert when its status changes.
+//! Repo health monitor: asks each repo's host (GitHub, GitLab, Gitea/Forgejo
+//! API, or plain `git ls-remote`) whether it is still reachable and posts a
+//! Discord alert when its status changes. For hosts other than github.com, the
+//! whole server going offline also counts as down.
 //!
 //! Only status *changes* alert (up -> down, down -> up, renamed), so a repo
 //! that stays down doesn't spam the channel every run. Last known status is
@@ -41,35 +43,41 @@ impl Default for MonitorConfig {
     }
 }
 
-/// A GitHub repository to watch.
+/// A repository to watch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRef {
-    pub owner: String,
-    pub name: String,
+    pub repo: crate::repo_ref::RepoRef,
     /// Where the latest local backup lives, if known. Shown in the alert.
     pub backup_path: Option<PathBuf>,
 }
 
 impl RepoRef {
+    /// A github.com repo.
     pub fn new(owner: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::from_repo(crate::repo_ref::RepoRef::github(
+            &owner.into(),
+            &name.into(),
+        ))
+    }
+    pub fn from_repo(repo: crate::repo_ref::RepoRef) -> Self {
         Self {
-            owner: owner.into(),
-            name: name.into(),
+            repo,
             backup_path: None,
         }
     }
+    /// `owner/name` on GitHub, `host/owner/name` elsewhere.
     pub fn full_name(&self) -> String {
-        format!("{}/{}", self.owner, self.name)
+        self.repo.to_string()
     }
     pub fn key(&self) -> String {
-        self.full_name().to_lowercase()
+        self.repo.key()
     }
     pub fn html_url(&self) -> String {
-        format!("https://github.com/{}", self.full_name())
+        self.repo.web_url()
     }
 }
 
-/// What GitHub said about a repo on one check.
+/// What the host said about a repo on one check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RepoStatus {
@@ -81,8 +89,11 @@ pub enum RepoStatus {
     Blocked { reason: String },
     /// The API reports `"disabled": true`.
     Disabled,
-    /// GitHub redirected to a different owner/name (renamed or transferred).
+    /// The host redirected to a different owner/name (renamed or transferred).
     Moved { to: String },
+    /// The whole server (not github.com) isn't answering, while the internet
+    /// otherwise works: connection refused, timeouts, DNS gone, 502/503/504.
+    HostDown { reason: String },
     /// Couldn't tell (rate limit, network error, 5xx). Never alerts and
     /// never overwrites the last known status.
     Unknown { reason: String },
@@ -92,7 +103,10 @@ impl RepoStatus {
     pub fn is_down(&self) -> bool {
         matches!(
             self,
-            RepoStatus::NotFound | RepoStatus::Blocked { .. } | RepoStatus::Disabled
+            RepoStatus::NotFound
+                | RepoStatus::Blocked { .. }
+                | RepoStatus::Disabled
+                | RepoStatus::HostDown { .. }
         )
     }
     /// Safe to run a backup now?
@@ -104,15 +118,20 @@ impl RepoStatus {
         match self {
             RepoStatus::Up => "reachable".into(),
             RepoStatus::NotFound => {
-                "GitHub returns 404 Not Found. The repo was deleted, made private, or taken down."
+                "The host returns 404 Not Found. The repo was deleted, made private, or taken down."
                     .into()
             }
             RepoStatus::Blocked { reason } => {
-                format!("GitHub has blocked access to this repo ({reason}).")
+                format!("The host has blocked access to this repo ({reason}).")
             }
-            RepoStatus::Disabled => "GitHub reports this repo as disabled.".into(),
+            RepoStatus::Disabled => "The host reports this repo as disabled.".into(),
             RepoStatus::Moved { to } => {
-                format!("GitHub now redirects this repo to {to} (renamed or transferred).")
+                format!("The host now redirects this repo to {to} (renamed or transferred).")
+            }
+            RepoStatus::HostDown { reason } => {
+                format!(
+                    "The server isn't responding ({reason}). The whole site may be down or taken offline."
+                )
             }
             RepoStatus::Unknown { reason } => format!("unknown ({reason})"),
         }
@@ -164,22 +183,31 @@ pub struct GitHubChecker {
 
 impl GitHubChecker {
     pub fn new(cfg: &MonitorConfig, token: Option<&str>) -> Result<Self> {
+        Self::with_base(
+            cfg.github_api_base
+                .clone()
+                .unwrap_or_else(|| DEFAULT_GITHUB_API.to_string()),
+            token,
+        )
+    }
+
+    fn with_base(api_base: String, token: Option<&str>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("gh-backup/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {
             http,
-            api_base: cfg
-                .github_api_base
-                .clone()
-                .unwrap_or_else(|| DEFAULT_GITHUB_API.to_string()),
+            api_base: api_base.trim_end_matches('/').to_string(),
             token: token.filter(|t| !t.is_empty()).map(str::to_string),
         })
     }
 
     pub async fn check(&self, repo: &RepoRef) -> RepoStatus {
-        let url = format!("{}/repos/{}/{}", self.api_base, repo.owner, repo.name);
+        let url = format!(
+            "{}/repos/{}/{}",
+            self.api_base, repo.repo.owner, repo.repo.name
+        );
         let mut req = self
             .http
             .get(&url)
@@ -205,6 +233,7 @@ impl GitHubChecker {
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         let message = body["message"].as_str().unwrap_or("").to_string();
         let block_reason = body["block"]["reason"].as_str().map(str::to_string);
+        let path = repo.repo.path();
 
         match status {
             200 => {
@@ -212,11 +241,9 @@ impl GitHubChecker {
                     return RepoStatus::Disabled;
                 }
                 match body["full_name"].as_str() {
-                    Some(full) if !full.eq_ignore_ascii_case(&repo.full_name()) => {
-                        RepoStatus::Moved {
-                            to: full.to_string(),
-                        }
-                    }
+                    Some(full) if !full.eq_ignore_ascii_case(&path) => RepoStatus::Moved {
+                        to: full.to_string(),
+                    },
                     Some(_) => RepoStatus::Up,
                     None => RepoStatus::Unknown {
                         reason: "unexpected response from GitHub".into(),
@@ -253,6 +280,183 @@ impl GitHubChecker {
     }
 }
 
+/// Checks repos on any host: GitHub through [`GitHubChecker`], Gitea/Forgejo
+/// and GitLab through their APIs, anything else with `git ls-remote`.
+pub struct Checker {
+    github: GitHubChecker,
+    cfg: crate::config::Config,
+    http: reqwest::Client,
+}
+
+/// Status codes meaning the server itself is unreachable (proxy/CDN errors
+/// such as Cloudflare's 52x when the origin is offline).
+fn host_down_status(code: u16) -> bool {
+    matches!(code, 502..=504 | 520..=530)
+}
+
+impl Checker {
+    pub fn new(cfg: &crate::config::Config) -> Result<Self> {
+        Ok(Self {
+            github: GitHubChecker::new(&cfg.monitor, cfg.github_token().as_deref())?,
+            cfg: cfg.clone(),
+            http: reqwest::Client::builder()
+                .user_agent(concat!("gh-backup/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(30))
+                .build()?,
+        })
+    }
+
+    pub async fn check(&self, repo: &RepoRef) -> RepoStatus {
+        if repo.repo.is_github() {
+            return self.github.check(repo).await;
+        }
+        let status = self.check_other(repo).await;
+        if let RepoStatus::HostDown { reason } = &status
+            && !self.internet_works().await
+        {
+            return RepoStatus::Unknown {
+                reason: format!("{reason}; but the internet seems to be down here too"),
+            };
+        }
+        status
+    }
+
+    async fn check_other(&self, w: &RepoRef) -> RepoStatus {
+        use crate::forge::{self, ForgeKind};
+        let repo = &w.repo;
+        let token = self.cfg.token_for(&repo.host);
+        let hint = self.cfg.host(&repo.host).and_then(|h| h.kind);
+        let kind = match forge::detect(repo, hint, token.as_deref()).await {
+            Ok(k) => k,
+            Err(e) => return host_error(&e),
+        };
+        if kind == ForgeKind::Plain {
+            return self.check_with_git(repo, token.as_deref()).await;
+        }
+        let url = format!(
+            "{}{}",
+            forge::api_base(repo, kind, None),
+            forge::repo_api_path(repo, kind)
+        );
+        let mut req = self.http.get(&url).header("Accept", "application/json");
+        if let Some(t) = &token {
+            req = match kind {
+                ForgeKind::Gitea => req.header("Authorization", format!("token {t}")),
+                ForgeKind::GitLab => req.header("PRIVATE-TOKEN", t),
+                _ => req.bearer_auth(t),
+            };
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return host_error(&e.into()),
+        };
+        let code = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let message = body["message"].as_str().unwrap_or("").to_string();
+        let name_key = if kind == ForgeKind::GitLab {
+            "path_with_namespace"
+        } else {
+            "full_name"
+        };
+        match code {
+            200 => match body[name_key].as_str() {
+                Some(full) if !full.eq_ignore_ascii_case(&repo.path()) => RepoStatus::Moved {
+                    to: full.to_string(),
+                },
+                Some(_) => RepoStatus::Up,
+                None => RepoStatus::Unknown {
+                    reason: format!("unexpected response from {}", repo.host),
+                },
+            },
+            404 => RepoStatus::NotFound,
+            451 => RepoStatus::Blocked {
+                reason: "HTTP 451, unavailable for legal reasons".into(),
+            },
+            401 | 403 if token.is_some() => RepoStatus::Unknown {
+                reason: format!("{} rejected the token ({code})", repo.host),
+            },
+            // Without a token, a repo that turned private looks like this on some hosts.
+            401 | 403 => RepoStatus::NotFound,
+            c if host_down_status(c) => RepoStatus::HostDown {
+                reason: format!("HTTP {c}"),
+            },
+            c => RepoStatus::Unknown {
+                reason: format!("{} returned HTTP {c} {message}", repo.host)
+                    .trim()
+                    .to_string(),
+            },
+        }
+    }
+
+    /// Plain git hosts: does `git ls-remote` still work?
+    async fn check_with_git(
+        &self,
+        repo: &crate::repo_ref::RepoRef,
+        token: Option<&str>,
+    ) -> RepoStatus {
+        let auth = token.map(|t| crate::git::GitAuth::for_host(&repo.base_url(), false, t));
+        let url = repo.clone_url();
+        let res = tokio::time::timeout(
+            Duration::from_secs(60),
+            crate::git::run(&["ls-remote", "--heads", &url], None, auth.as_ref()),
+        )
+        .await;
+        let err = match res {
+            Ok(Ok(_)) => return RepoStatus::Up,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => {
+                return RepoStatus::HostDown {
+                    reason: "git timed out".into(),
+                };
+            }
+        };
+        let low = err.to_lowercase();
+        if low.contains("could not resolve host")
+            || low.contains("failed to connect")
+            || low.contains("connection refused")
+            || low.contains("timed out")
+            || low.contains("connection reset")
+            || [" 502", " 503", " 504", " 52"]
+                .iter()
+                .any(|c| low.contains(&format!("returned error:{c}")))
+        {
+            RepoStatus::HostDown {
+                reason: err.lines().last().unwrap_or("").trim().to_string(),
+            }
+        } else if low.contains("not found")
+            || low.contains("404")
+            || low.contains("does not appear to be a git repository")
+            || low.contains("could not read username")
+            || low.contains("authentication failed")
+        {
+            RepoStatus::NotFound
+        } else {
+            RepoStatus::Unknown { reason: err }
+        }
+    }
+
+    /// Is the internet working from here? (So a dead Wi-Fi doesn't look like
+    /// a dead server.) Asks the GitHub API, which is almost always up.
+    async fn internet_works(&self) -> bool {
+        self.http.head(&self.github.api_base).send().await.is_ok()
+    }
+}
+
+/// A request that never got an answer: the server is unreachable.
+fn host_error(e: &anyhow::Error) -> RepoStatus {
+    let reason = e
+        .chain()
+        .last()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| e.to_string());
+    let reason = if reason.to_lowercase().contains("dns") || reason.contains("resolve") {
+        format!("its name no longer resolves: {reason}")
+    } else {
+        reason
+    };
+    RepoStatus::HostDown { reason }
+}
+
 /// Run one monitoring pass over `repos`.
 ///
 /// Checks every repo, re-checks newly-down ones after `recheck_delay_secs`,
@@ -266,7 +470,24 @@ pub async fn run_check(
     repos: &[RepoRef],
     state_file: &Path,
 ) -> Result<Vec<RepoCheck>> {
-    let checker = GitHubChecker::new(cfg, github_token)?;
+    let mut full = crate::config::Config {
+        monitor: cfg.clone(),
+        ..Default::default()
+    };
+    full.github.token = github_token.map(str::to_string);
+    run_check_all(&full, discord, repos, state_file).await
+}
+
+/// Like [`run_check`], with the whole config so repos on any host can be
+/// checked with their own tokens.
+pub async fn run_check_all(
+    full_cfg: &crate::config::Config,
+    discord: Option<&DiscordNotifier>,
+    repos: &[RepoRef],
+    state_file: &Path,
+) -> Result<Vec<RepoCheck>> {
+    let cfg = &full_cfg.monitor;
+    let checker = Checker::new(full_cfg)?;
     let mut state = load_state(state_file)?;
 
     let mut statuses = Vec::with_capacity(repos.len());
@@ -296,7 +517,7 @@ pub async fn run_check(
 
         if let RepoStatus::Unknown { reason } = &status {
             // Keep the last known status untouched; just note the failed check.
-            eprintln!("monitor: {}: couldn't check: {reason}", repo.full_name());
+            crate::warn_line!("monitor: {}: couldn't check: {reason}", repo.full_name());
             if let Some(e) = state.repos.get_mut(&key) {
                 e.last_checked = now;
                 e.last_error = Some(reason.clone());
@@ -315,7 +536,7 @@ pub async fn run_check(
         if let (Some(a), Some(d)) = (&alert, discord)
             && let Err(e) = d.send(a).await
         {
-            eprintln!("monitor: {}: Discord alert failed: {e:#}", repo.full_name());
+            crate::warn_line!("monitor: {}: Discord alert failed: {e:#}", repo.full_name());
             alert_error = Some(format!("{e:#}"));
         }
 
@@ -387,14 +608,14 @@ fn build_alert(
                 severity: Severity::Recovered,
                 title: format!("🟢 {} is back", repo.full_name()),
                 url: Some(repo.html_url()),
-                description: "GitHub is serving this repo again.".into(),
+                description: "The repo is reachable again.".into(),
                 fields,
             })
         }
         (RepoStatus::Moved { to }, _) => Some(Alert {
             severity: Severity::Info,
             title: format!("🟡 {} moved", repo.full_name()),
-            url: Some(format!("https://github.com/{to}")),
+            url: Some(format!("{}/{to}", repo.repo.base_url())),
             description: format!(
                 "{}\nBackups keep working through the redirect, but you may want to update the URL in gh-backup.toml.",
                 now_status.describe()

@@ -11,17 +11,76 @@ pub struct Config {
     pub backup_dir: Option<PathBuf>,
     #[serde(default)]
     pub github: GitHubConfig,
+    /// `[hosts."git.example.com"]`: tokens and types for git hosts other than github.com.
+    #[serde(default)]
+    pub hosts: std::collections::BTreeMap<String, HostConfig>,
     #[serde(default)]
     pub repos: Vec<RepoEntry>,
     #[serde(default)]
     pub discord: crate::discord::DiscordConfig,
     #[serde(default)]
     pub monitor: crate::monitor::MonitorConfig,
+    #[serde(default)]
+    pub gui: GuiConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
+}
+
+/// `[backup]`: how backups download.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// How many requests to a host run at the same time (1 to 32).
+    pub parallel_downloads: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            parallel_downloads: 8,
+        }
+    }
+}
+
+impl BackupConfig {
+    pub fn parallel(&self) -> usize {
+        self.parallel_downloads.clamp(1, 32)
+    }
+}
+
+/// `[gui]`: desktop app preferences.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct GuiConfig {
+    /// Start "Back up automatically" switched on.
+    pub auto_run: bool,
+    /// Check every repo's status when the app opens.
+    pub check_on_start: bool,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            auto_run: false,
+            check_on_start: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GitHubConfig {
     pub token: Option<String>,
+}
+
+/// One `[hosts."<host>"]` table.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct HostConfig {
+    /// Access token for this host's API and git (read access is enough).
+    pub token: Option<String>,
+    /// `github` (GitHub Enterprise), `gitlab`, `gitea`/`forgejo` or `git`
+    /// (plain git, no API). Detected automatically when left out.
+    #[serde(rename = "type")]
+    pub kind: Option<crate::forge::ForgeKind>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +158,25 @@ impl Config {
             .filter(|t| !t.trim().is_empty())
             .or_else(|| self.github.token.clone().filter(|t| !t.trim().is_empty()))
     }
+
+    /// The `[hosts]` entry for a host, matched case-insensitively.
+    pub fn host(&self, host: &str) -> Option<&HostConfig> {
+        self.hosts
+            .iter()
+            .find(|(h, _)| h.trim().eq_ignore_ascii_case(host))
+            .map(|(_, c)| c)
+    }
+
+    /// Token for a repo's host: the GitHub token for github.com, else the
+    /// `[hosts."<host>"] token`.
+    pub fn token_for(&self, host: &str) -> Option<String> {
+        if host == crate::repo_ref::GITHUB {
+            return self.github_token();
+        }
+        self.host(host)
+            .and_then(|h| h.token.clone())
+            .filter(|t| !t.trim().is_empty())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -156,10 +234,7 @@ pub fn add_repo(path: &Path, url: &str) -> Result<RepoRef> {
         anyhow::bail!("{repo} is already in the list");
     }
     let mut t = toml_edit::Table::new();
-    t.insert(
-        "url",
-        toml_edit::value(format!("https://github.com/{repo}")),
-    );
+    t.insert("url", toml_edit::value(repo.web_url()));
     repos.push(t);
     write_doc(path, &doc)?;
     Ok(repo)
@@ -193,4 +268,196 @@ pub fn set_frozen(path: &Path, repo: &RepoRef, frozen: bool) -> Result<()> {
         t.remove("frozen");
     }
     write_doc(path, &doc)
+}
+
+/// The settings the desktop app edits. Empty strings mean "not set".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Settings {
+    pub github_token: String,
+    pub discord_bot_token: String,
+    pub discord_channel_id: String,
+    pub discord_mention: String,
+    pub interval_secs: u64,
+    pub recheck_delay_secs: u64,
+    /// Empty: the default `backups` folder next to the program.
+    pub backup_dir: String,
+    pub auto_run: bool,
+    pub check_on_start: bool,
+    /// Requests to a host at the same time.
+    pub parallel_downloads: usize,
+    /// Other git hosts, in the order shown.
+    pub hosts: Vec<HostSetting>,
+}
+
+/// One row of "Other git hosts" in the desktop app.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostSetting {
+    pub host: String,
+    /// None: detect automatically.
+    pub kind: Option<crate::forge::ForgeKind>,
+    pub token: String,
+}
+
+impl Settings {
+    /// What the config file currently says (environment variables not applied).
+    pub fn from_config(cfg: &Config) -> Self {
+        let s = |v: &Option<String>| v.clone().unwrap_or_default();
+        Settings {
+            github_token: s(&cfg.github.token),
+            discord_bot_token: s(&cfg.discord.bot_token),
+            discord_channel_id: s(&cfg.discord.channel_id),
+            discord_mention: s(&cfg.discord.mention),
+            interval_secs: cfg.monitor.interval_secs,
+            recheck_delay_secs: cfg.monitor.recheck_delay_secs,
+            backup_dir: cfg
+                .backup_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            auto_run: cfg.gui.auto_run,
+            check_on_start: cfg.gui.check_on_start,
+            parallel_downloads: cfg.backup.parallel(),
+            hosts: cfg
+                .hosts
+                .iter()
+                .map(|(h, c)| HostSetting {
+                    host: h.clone(),
+                    kind: c.kind,
+                    token: s(&c.token),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Writes the settings into the config file (creating it if needed), keeping
+/// everything else in it. Empty values are removed from the file.
+pub fn save_settings(path: &Path, s: &Settings) -> Result<()> {
+    let mut doc = read_doc(path)?;
+    fn set(doc: &mut toml_edit::DocumentMut, table: &str, key: &str, value: &str) -> Result<()> {
+        let value = value.trim();
+        if value.is_empty() && !doc.contains_key(table) {
+            return Ok(());
+        }
+        let t = doc
+            .entry(table)
+            .or_insert_with(toml_edit::table)
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("`{table}` in the config must be a [{table}] table"))?;
+        if value.is_empty() {
+            t.remove(key);
+        } else {
+            t.insert(key, toml_edit::value(value));
+        }
+        Ok(())
+    }
+    set(&mut doc, "github", "token", &s.github_token)?;
+    set(&mut doc, "discord", "bot_token", &s.discord_bot_token)?;
+    set(&mut doc, "discord", "channel_id", &s.discord_channel_id)?;
+    set(&mut doc, "discord", "mention", &s.discord_mention)?;
+    let dir = s.backup_dir.trim();
+    if dir.is_empty() {
+        doc.remove("backup_dir");
+    } else {
+        // Keep it as a top-level key: put it before any [table].
+        doc.insert("backup_dir", toml_edit::value(dir));
+    }
+    let m = doc
+        .entry("monitor")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("`monitor` in the config must be a [monitor] table"))?;
+    m.insert(
+        "interval_secs",
+        toml_edit::value(s.interval_secs.max(60) as i64),
+    );
+    m.insert(
+        "recheck_delay_secs",
+        toml_edit::value(s.recheck_delay_secs as i64),
+    );
+    let g = doc
+        .entry("gui")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("`gui` in the config must be a [gui] table"))?;
+    g.insert("auto_run", toml_edit::value(s.auto_run));
+    g.insert("check_on_start", toml_edit::value(s.check_on_start));
+    let b = doc
+        .entry("backup")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("`backup` in the config must be a [backup] table"))?;
+    b.insert(
+        "parallel_downloads",
+        toml_edit::value(s.parallel_downloads.clamp(1, 32) as i64),
+    );
+    save_hosts(&mut doc, &s.hosts)?;
+    write_doc(path, &doc)
+}
+
+/// Writes `[hosts."<host>"]` tables: one per row with a host name, removing
+/// hosts no longer listed. Rows without a token or type are dropped.
+fn save_hosts(doc: &mut toml_edit::DocumentMut, rows: &[HostSetting]) -> Result<()> {
+    let rows: Vec<&HostSetting> = rows
+        .iter()
+        .filter(|r| {
+            !host_name(&r.host).is_empty() && (r.kind.is_some() || !r.token.trim().is_empty())
+        })
+        .collect();
+    if rows.is_empty() && !doc.contains_key("hosts") {
+        return Ok(());
+    }
+    let hosts = doc
+        .entry("hosts")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("`hosts` in the config must be a [hosts] table"))?;
+    hosts.set_implicit(true);
+    let keep: Vec<String> = rows.iter().map(|r| host_name(&r.host)).collect();
+    let old: Vec<String> = hosts.iter().map(|(k, _)| k.to_string()).collect();
+    for k in old {
+        if !keep.iter().any(|h| h.eq_ignore_ascii_case(&k)) {
+            hosts.remove(&k);
+        }
+    }
+    for r in rows {
+        let name = host_name(&r.host);
+        let existing = hosts
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+            .map(|(k, _)| k.to_string());
+        let key = existing.unwrap_or(name);
+        let t = hosts
+            .entry(&key)
+            .or_insert_with(toml_edit::table)
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("[hosts.\"{key}\"] must be a table"))?;
+        let token = r.token.trim();
+        if token.is_empty() {
+            t.remove("token");
+        } else {
+            t.insert("token", toml_edit::value(token));
+        }
+        match r.kind {
+            Some(k) => {
+                t.insert("type", toml_edit::value(k.as_str()));
+            }
+            None => {
+                t.remove("type");
+            }
+        }
+    }
+    if hosts.is_empty() {
+        doc.remove("hosts");
+    }
+    Ok(())
+}
+
+/// Accepts `git.example.com` or a pasted link like `https://git.example.com/x`.
+pub fn host_name(input: &str) -> String {
+    let s = input.trim();
+    let s = s.split_once("://").map(|(_, r)| r).unwrap_or(s);
+    let s = s.split('/').next().unwrap_or("");
+    let s = s.rsplit('@').next().unwrap_or(s);
+    s.to_ascii_lowercase()
 }

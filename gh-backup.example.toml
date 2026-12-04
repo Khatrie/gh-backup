@@ -11,8 +11,20 @@
 # Better: set the GITHUB_TOKEN environment variable instead of writing it here.
 # token = "github_pat_..."
 
+# Other git hosts (GitLab, Gitea, Forgejo, Codeberg, or any git server).
+# Public repos need no setup: the host type is detected by asking the server.
+# Add a table for a host to give it a token (private repos, higher limits) or
+# to set its type: "gitea" (also Forgejo), "gitlab", "github" (Enterprise),
+# or "git" (plain git: history only, no pull requests or releases).
+# [hosts."git.example.com"]
+# token = "..."
+# type  = "forgejo"
+
 [[repos]]
 url = "https://github.com/owner/repo"
+
+[[repos]]
+url = "https://codeberg.org/owner/repo"   # any host works: Gitea/Forgejo, GitLab, plain git
 
 [[repos]]
 url = "https://github.com/owner/another-repo"
@@ -28,3 +40,10 @@ frozen = true   # still checked, but its backup is kept as it is (never updated)
 [monitor]
 interval_secs      = 3600   # how often `gh-backup daemon` checks and backs up
 recheck_delay_secs = 60     # confirm a repo is really down before alerting
+
+[gui]
+auto_run       = false  # desktop app: start with "Back up automatically" on
+check_on_start = true   # desktop app: check every repo's status when it opens
+
+[backup]
+parallel_downloads = 8  # requests to a host at the same time while backing up (1-32)

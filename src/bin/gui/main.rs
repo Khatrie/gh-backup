@@ -4,10 +4,12 @@
 //! Uses the same config file (gh-backup.toml), backup folder and status file
 //! as the command-line tool, so the two can be used side by side.
 
-// No console window behind the app on Windows (release builds).
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// No console window behind the app on Windows, in debug builds too.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod logfile;
 mod model;
+mod settings;
 mod worker;
 
 use eframe::egui::{self, Align, Color32, Id, Layout, RichText, ScrollArea, TextEdit, Ui, Vec2};
@@ -18,7 +20,7 @@ use model::{Health, Row, Snapshot};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use worker::{Job, JobKind, Level, Msg, Worker};
+use worker::{Job, JobKind, Level, Msg, TestKind, Worker};
 
 fn main() -> eframe::Result {
     // Optional: `gh-backup-gui --config path/to/gh-backup.toml`
@@ -29,6 +31,7 @@ fn main() -> eframe::Result {
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
 
+    logfile::init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("gh-backup")
@@ -36,11 +39,16 @@ fn main() -> eframe::Result {
             .with_min_inner_size([760.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let res = eframe::run_native(
         "gh-backup",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, cfg_arg)))),
-    )
+    );
+    match &res {
+        Ok(()) => logfile::write("==== closed normally ===="),
+        Err(e) => logfile::write(&format!("==== stopped with an error: {e} ====")),
+    }
+    res
 }
 
 struct LogLine {
@@ -55,6 +63,10 @@ struct App {
     worker: Worker,
     /// Repo key -> what's happening to it right now.
     busy: HashMap<String, &'static str>,
+    /// Backup progress per repo key, while a backup runs.
+    progress: HashMap<String, gh_backup::log::Progress>,
+    /// Repos whose latest backup attempt failed (this session): when, and why.
+    failed: HashMap<String, (chrono::DateTime<chrono::Utc>, String)>,
     /// Jobs sent to the worker and not finished yet.
     pending_jobs: usize,
     log: Vec<LogLine>,
@@ -66,6 +78,8 @@ struct App {
     remove_files_too: bool,
     auto_run: bool,
     next_auto: Instant,
+    /// Open Settings window, if any.
+    settings: Option<settings::Form>,
 }
 
 impl App {
@@ -76,6 +90,8 @@ impl App {
             cfg_arg,
             snap,
             busy: HashMap::new(),
+            progress: HashMap::new(),
+            failed: HashMap::new(),
             pending_jobs: 0,
             log: Vec::new(),
             selected: None,
@@ -86,6 +102,7 @@ impl App {
             remove_files_too: false,
             auto_run: false,
             next_auto: Instant::now(),
+            settings: None,
         };
         app.info(format!(
             "Config: {}{}",
@@ -96,8 +113,11 @@ impl App {
                 " (will be created when you add a repo)"
             }
         ));
+        app.auto_run = app.snap.cfg.gui.auto_run;
         // A status check is one cheap API call per repo, so do it on open.
-        app.check_all();
+        if app.snap.cfg.gui.check_on_start && !app.auto_run {
+            app.check_all();
+        }
         app
     }
 
@@ -106,6 +126,13 @@ impl App {
     }
 
     fn push_log(&mut self, level: Level, text: String) {
+        let tag = match level {
+            Level::Info => "info ",
+            Level::Good => "ok   ",
+            Level::Warn => "WARN ",
+            Level::Error => "ERROR",
+        };
+        logfile::write(&format!("{tag} {text}"));
         self.log.push(LogLine {
             at: chrono::Local::now(),
             level,
@@ -231,12 +258,113 @@ impl App {
                     self.busy.remove(&key);
                 }
                 Msg::Log(l, t) => self.push_log(l, t),
+                Msg::Progress(key, Some(p)) => {
+                    self.progress.insert(key, p);
+                }
+                Msg::Progress(key, None) => {
+                    self.progress.remove(&key);
+                }
+                Msg::BackupResult(key, Ok(())) => {
+                    self.failed.remove(&key);
+                }
+                Msg::BackupResult(key, Err(e)) => {
+                    self.failed.insert(key, (chrono::Utc::now(), e));
+                }
+                Msg::TestResult(kind, res) => {
+                    if let Some(f) = &mut self.settings {
+                        let slot = match kind {
+                            TestKind::GitHub => Some(&mut f.github_test),
+                            TestKind::Discord => Some(&mut f.discord_test),
+                            TestKind::Host(i) => f.host_tests.get_mut(i),
+                        };
+                        if let Some(slot) = slot {
+                            *slot = settings::TestState::Done(res);
+                        }
+                    }
+                }
                 Msg::Finished => {
                     self.pending_jobs = self.pending_jobs.saturating_sub(1);
                     if self.pending_jobs == 0 {
                         self.busy.clear();
+                        self.progress.clear();
                     }
                     self.reload();
+                }
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.settings = Some(settings::Form::new(config::Settings::from_config(
+            &self.snap.cfg,
+        )));
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(form) = &mut self.settings else {
+            return;
+        };
+        let env = settings::EnvOverrides::read();
+        let colors = settings::Colors {
+            good: GREEN,
+            bad: RED,
+            warn: AMBER,
+        };
+        let mut outcome = settings::Outcome::None;
+        let resp = egui::Modal::new(Id::unique("settings")).show(ctx, |ui| {
+            outcome = form.ui(ui, &env, colors);
+        });
+        // Clicking outside or Esc closes only when nothing would be lost.
+        if resp.should_close() && !form.changed() {
+            outcome = settings::Outcome::Cancel;
+        }
+        match outcome {
+            settings::Outcome::None => {}
+            settings::Outcome::Cancel => self.settings = None,
+            settings::Outcome::TestGitHub => {
+                form.github_test = settings::TestState::Running;
+                self.worker
+                    .test_github(form.s.github_token.trim().to_string());
+            }
+            settings::Outcome::TestHost(i) => {
+                if let (Some(h), Some(t)) = (form.s.hosts.get(i), form.host_tests.get_mut(i)) {
+                    *t = settings::TestState::Running;
+                    self.worker
+                        .test_host(i, h.host.clone(), h.kind, h.token.trim().to_string());
+                }
+            }
+            settings::Outcome::TestDiscord => {
+                form.discord_test = settings::TestState::Running;
+                let dc = gh_backup::discord::DiscordConfig {
+                    bot_token: Some(form.s.discord_bot_token.trim().to_string()),
+                    channel_id: Some(form.s.discord_channel_id.trim().to_string()),
+                    mention: None,
+                    api_base: self.snap.cfg.discord.api_base.clone(),
+                };
+                self.worker.test_discord(dc);
+            }
+            settings::Outcome::OpenConfigFile => {
+                let p = self.snap.config_path.clone();
+                if !p.exists() {
+                    let _ = config::save_settings(&p, &form.s);
+                    self.reload();
+                }
+                if let Err(e) = model::open_path(&p) {
+                    self.error(format!("Couldn't open the config file: {e}"));
+                }
+            }
+            settings::Outcome::Save => {
+                let s = form.s.clone();
+                match config::save_settings(&self.snap.config_path, &s) {
+                    Ok(()) => {
+                        self.settings = None;
+                        self.reload();
+                        self.push_log(
+                            Level::Good,
+                            format!("Settings saved to {}", self.snap.config_path.display()),
+                        );
+                    }
+                    Err(e) => self.error(format!("Couldn't save settings: {e:#}")),
                 }
             }
         }
@@ -292,6 +420,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.repo_table(ui));
 
         self.remove_dialog(ui.ctx());
+        self.settings_dialog(ui.ctx());
     }
 }
 
@@ -299,7 +428,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("gh-backup").strong());
-            ui.label(RichText::new("GitHub repository backups").color(muted(ui)));
+            ui.label(RichText::new("Git repository backups").color(muted(ui)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.pending_jobs > 0 {
                     ui.spinner();
@@ -317,7 +446,7 @@ impl App {
         ui.horizontal(|ui| {
             let edit = ui.add(
                 TextEdit::singleline(&mut self.add_text)
-                    .hint_text("Paste a GitHub link or owner/repo to back it up")
+                    .hint_text("Paste a repo link (GitHub, GitLab, Gitea, Forgejo or any git host) to back it up")
                     .desired_width(420.0),
             );
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -346,7 +475,7 @@ impl App {
             if ui
                 .add_enabled(has_rows, egui::Button::new("🔄 Check all"))
                 .on_hover_text(
-                    "Ask GitHub whether each repo is still up. Doesn't back anything up.",
+                    "Ask each repo's host whether it is still up. Doesn't back anything up.",
                 )
                 .clicked()
             {
@@ -392,16 +521,11 @@ impl App {
                     }
                 }
                 if ui
-                    .add_enabled(self.snap.config_exists, egui::Button::new("⚙ Config file"))
-                    .on_hover_text(format!(
-                        "{}\nEdit it for the GitHub token, Discord bot and check interval. \
-                         Changes show up after the next action or ⟳.",
-                        self.snap.config_path.display()
-                    ))
+                    .button("⚙ Settings")
+                    .on_hover_text("Tokens, Discord alerts and schedule")
                     .clicked()
-                    && let Err(e) = model::open_path(&self.snap.config_path)
                 {
-                    self.error(format!("Couldn't open the config file: {e}"));
+                    self.open_settings();
                 }
                 if ui.button("⟳").on_hover_text("Reload from disk").clicked() {
                     self.reload();
@@ -410,7 +534,8 @@ impl App {
         });
 
         // Warnings
-        let token = self.snap.cfg.github_token().is_some();
+        let token = self.snap.cfg.github_token().is_some()
+            || !self.snap.rows.iter().any(|r| r.repo.is_github());
         let discord = self.snap.cfg.discord.resolve().is_some();
         if !token || !discord || !self.snap.problems.is_empty() || !self.snap.bad_urls.is_empty() {
             ui.add_space(6.0);
@@ -427,18 +552,28 @@ impl App {
             );
         }
         if !token {
-            ui.label(RichText::new(
-                "⚠ No GitHub token set. Public repos work, but GitHub allows only 60 requests an hour \
-                 without one and private repos need it. Set GITHUB_TOKEN or [github] token in the config.",
-            ).color(AMBER));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(
+                    "⚠ No GitHub token set. Public repos work, but GitHub allows only 60 requests an hour \
+                     without one, and private repos need it.",
+                ).color(AMBER));
+                if ui.small_button("Add a token").clicked() {
+                    self.open_settings();
+                }
+            });
         }
         if !discord {
-            ui.label(
-                RichText::new(
-                    "ℹ Discord alerts are off. Add bot_token and channel_id under [discord] in the config to be told when a repo goes down.",
-                )
-                .color(muted(ui)),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(
+                        "ℹ Discord alerts are off, so you won't be told when a repo goes down.",
+                    )
+                    .color(muted(ui)),
+                );
+                if ui.small_button("Set up Discord").clicked() {
+                    self.open_settings();
+                }
+            });
         }
     }
 
@@ -448,7 +583,7 @@ impl App {
                 ui.add_space(80.0);
                 ui.heading("No repositories yet");
                 ui.add_space(6.0);
-                ui.label("Paste a GitHub link above and press Add repo to start backing it up.");
+                ui.label("Paste a repo link above and press Add repo to start backing it up.");
             });
             return;
         }
@@ -554,7 +689,7 @@ impl App {
                     tr.col(|ui| {
                         ui.label(RichText::new(row.repo.to_string()).strong());
                     });
-                    tr.col(|ui| status_cell(ui, row, busy));
+                    tr.col(|ui| status_cell(ui, row, busy, self.progress.get(&key)));
                     tr.col(|ui| {
                         match row
                             .known
@@ -570,15 +705,40 @@ impl App {
                             }
                         }
                     });
-                    tr.col(|ui| match row.backup.as_ref().and_then(|b| b.finished_at) {
-                        Some(t) => {
-                            ui.label(model::ago(t)).on_hover_text(model::exact(t));
+                    let failed = self.failed.get(&key);
+                    tr.col(|ui| {
+                        let current = row
+                            .backup
+                            .as_ref()
+                            .and_then(|b| b.up_to_date_at.max(b.finished_at));
+                        match current {
+                            Some(t) => {
+                                let mut hover = model::exact(t);
+                                if let Some(b) = &row.backup
+                                    && b.up_to_date_at.is_some_and(|u| Some(u) > b.finished_at)
+                                    && let Some(f) = b.finished_at
+                                {
+                                    hover = format!(
+                                        "Checked {}: nothing had changed since the backup taken {}",
+                                        model::exact(t),
+                                        model::exact(f)
+                                    );
+                                }
+                                ui.label(model::ago(t)).on_hover_text(hover);
+                            }
+                            None if row.backup.is_some() => {
+                                ui.label("yes");
+                            }
+                            None => {
+                                ui.label(RichText::new("none yet").color(muted(ui)));
+                            }
                         }
-                        None if row.backup.is_some() => {
-                            ui.label("yes");
-                        }
-                        None => {
-                            ui.label(RichText::new("none yet").color(muted(ui)));
+                        if let Some((when, err)) = failed {
+                            ui.label(RichText::new("⚠ last try failed").color(RED))
+                                .on_hover_text(format!(
+                                    "The backup attempt {} failed, so the backup shown is the older one.\n\n{err}",
+                                    model::ago(*when)
+                                ));
                         }
                     });
                     tr.col(|ui| {
@@ -659,6 +819,10 @@ impl App {
             }
             Action::Check(r) => self.check_one(r),
             Action::Backup(r) => self.backup_one(r),
+            Action::Export(r) => {
+                self.mark_queued(&r);
+                self.send(JobKind::Export(r));
+            }
             Action::Freeze(r, f) => self.set_frozen(&r, f),
             Action::Open(p) => {
                 if let Err(e) = model::open_path(&p) {
@@ -695,8 +859,11 @@ impl App {
                 });
             });
             ui.hyperlink_to(
-                format!("github.com/{}", row.repo),
-                format!("https://github.com/{}", row.repo),
+                row.repo
+                    .web_url()
+                    .trim_start_matches("https://")
+                    .to_string(),
+                row.repo.web_url(),
             );
             if let Some(d) = row.backup.as_ref().and_then(|b| b.description.as_ref()) {
                 ui.label(RichText::new(d).italics().color(muted(ui)));
@@ -704,7 +871,10 @@ impl App {
             ui.add_space(10.0);
 
             section(ui, "Status");
-            status_cell(ui, row, busy);
+            status_cell(ui, row, busy, self.progress.get(&row.key()));
+            if let Some(p) = self.progress.get(&row.key()) {
+                progress_details(ui, p);
+            }
             if let Some(k) = &row.known {
                 ui.label(k.status.describe());
                 kv(
@@ -734,6 +904,17 @@ impl App {
             ui.add_space(10.0);
 
             section(ui, "Latest backup");
+            if let Some((when, err)) = self.failed.get(&row.key()) {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ The backup attempt {} failed. What's shown below is the previous good backup, which was kept.",
+                        model::ago(*when)
+                    ))
+                    .color(RED),
+                );
+                ui.label(RichText::new(err).small().color(RED));
+                ui.add_space(4.0);
+            }
             match &row.backup {
                 Some(b) => {
                     kv(
@@ -742,6 +923,17 @@ impl App {
                         b.finished_at
                             .map(|t| format!("{} ({})", model::exact(t), model::ago(t))),
                     );
+                    if let Some(u) = b.up_to_date_at.filter(|u| Some(*u) > b.finished_at) {
+                        kv(
+                            ui,
+                            "Still current",
+                            Some(format!(
+                                "checked {} ({}), nothing had changed",
+                                model::exact(u),
+                                model::ago(u)
+                            )),
+                        );
+                    }
                     kv(ui, "Branches", Some(b.branches.to_string()));
                     kv(ui, "Tags", Some(b.tags.to_string()));
                     kv(ui, "Pull requests", Some(b.pulls.to_string()));
@@ -761,7 +953,17 @@ impl App {
                         );
                     });
                     for w in &b.warnings {
-                        ui.label(RichText::new(format!("⚠ {w}")).color(AMBER));
+                        // Older backups stored long server errors; keep the
+                        // panel tidy and put the full text on hover.
+                        let short: String = w.lines().next().unwrap_or("").chars().take(110).collect();
+                        let cut = short.len() < w.len();
+                        let r = ui.label(
+                            RichText::new(format!("⚠ {short}{}", if cut { "…" } else { "" }))
+                                .color(AMBER),
+                        );
+                        if cut {
+                            r.on_hover_text(w);
+                        }
                     }
                 }
                 None => {
@@ -806,6 +1008,19 @@ impl App {
                 }
                 if ui
                     .add_enabled(
+                        idle && row.backup.is_some(),
+                        egui::Button::new("📦 Export as one file"),
+                    )
+                    .on_hover_text(
+                        "Writes the git history as a single .bundle file in the exports folder, \
+                         to copy or send somewhere. Restore it with: git clone --mirror <file>",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::Export(row.repo.clone()));
+                }
+                if ui
+                    .add_enabled(
                         idle,
                         egui::Button::new(RichText::new("🗑 Remove").color(RED)),
                     )
@@ -827,6 +1042,18 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("Clear").clicked() {
                     self.log.clear();
+                }
+                if let Some(p) = logfile::path()
+                    && ui
+                        .small_button("Log file")
+                        .on_hover_text(format!(
+                            "Open {}: everything shown here, kept across runs, plus details of any crash",
+                            p.display()
+                        ))
+                        .clicked()
+                    && let Err(e) = model::open_path(&p)
+                {
+                    self.error(format!("Couldn't open the log file: {e}"));
                 }
             });
         });
@@ -922,9 +1149,30 @@ enum Action {
     Freeze(RepoRef, bool),
     Open(PathBuf),
     AskRemove(RepoRef),
+    Export(RepoRef),
 }
 
-fn status_cell(ui: &mut Ui, row: &Row, busy: Option<&'static str>) {
+fn status_cell(
+    ui: &mut Ui,
+    row: &Row,
+    busy: Option<&'static str>,
+    progress: Option<&gh_backup::log::Progress>,
+) {
+    if let (Some(_), Some(p)) = (busy, progress) {
+        let text = match p.fraction {
+            Some(f) => format!("{}/{} {} {:.0}%", p.step, p.steps, p.phase, f * 100.0),
+            None => format!("{}/{} {}…", p.step, p.steps, p.phase),
+        };
+        let bar = egui::ProgressBar::new(p.fraction.unwrap_or(0.0))
+            .desired_width(ui.available_width().clamp(120.0, 260.0))
+            .text(RichText::new(text).small())
+            .animate(p.fraction.is_none());
+        let r = ui.add(bar);
+        if !p.detail.is_empty() {
+            r.on_hover_text(&p.detail);
+        }
+        return;
+    }
     if let Some(what) = busy {
         ui.spinner();
         ui.label(RichText::new(what).color(BLUE));
@@ -950,6 +1198,22 @@ fn status_cell(ui: &mut Ui, row: &Row, busy: Option<&'static str>) {
     if row.frozen {
         ui.label(RichText::new("❄").color(BLUE))
             .on_hover_text("Frozen: backup isn't updated");
+    }
+}
+
+/// The larger progress view in the repo's details panel.
+fn progress_details(ui: &mut Ui, p: &gh_backup::log::Progress) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(format!("Step {} of {}: {}", p.step, p.steps, p.phase)).strong());
+    let mut bar = egui::ProgressBar::new(p.fraction.unwrap_or(0.0))
+        .desired_width(ui.available_width().min(420.0))
+        .animate(p.fraction.is_none());
+    if let Some(f) = p.fraction {
+        bar = bar.show_percentage().text(format!("{:.0}%", f * 100.0));
+    }
+    ui.add(bar);
+    if !p.detail.is_empty() {
+        ui.label(RichText::new(&p.detail).small().color(muted(ui)));
     }
 }
 
