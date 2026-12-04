@@ -201,9 +201,9 @@ async fn build_backup(
         .await
         .context("the new bundle failed verification")?;
     }
-    tokio::fs::remove_dir_all(&mirror).await?;
-
-    // Pull requests and releases (not for plain git hosts).
+    // Pull requests and releases (not for plain git hosts). The mirror is
+    // kept until then: PR commit lists and diffs the server fails to send are
+    // rebuilt from it.
     let pulls_dir = dir.join("pulls");
     tokio::fs::create_dir_all(&pulls_dir).await?;
     let (pull_count, rel) = match &remote.api {
@@ -213,6 +213,7 @@ async fn build_backup(
                 api,
                 &survey.pulls,
                 previous,
+                &mirror,
                 &pulls_dir,
                 &mut warnings,
             )
@@ -239,6 +240,7 @@ async fn build_backup(
             )
         }
     };
+    tokio::fs::remove_dir_all(&mirror).await?;
     warnings.sort();
 
     let manifest = json!({
@@ -461,6 +463,7 @@ async fn save_pulls(
     api: &GitHub,
     list: &[Value],
     previous: Option<&Path>,
+    mirror: &Path,
     pulls_dir: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<usize> {
@@ -502,7 +505,15 @@ async fn save_pulls(
         let same = pr["updated_at"]
             .as_str()
             .is_some_and(|u| old_updated.get(&number).map(String::as_str) == Some(u));
-        let old_dir = previous.map(|p| p.join("pulls").join(number.to_string()));
+        // A PR saved without its commit list last time (server error) is
+        // fetched again so the gap gets filled.
+        let old_dir = previous
+            .map(|p| p.join("pulls").join(number.to_string()))
+            .filter(|d| {
+                std::fs::read_to_string(d.join("commits.json"))
+                    .map(|t| t.trim() != "[]")
+                    .unwrap_or(remote.kind == ForgeKind::GitLab)
+            });
         if same
             && let Some(old_dir) = old_dir.filter(|d| d.is_dir())
             && crate::incremental::link_or_copy_dir(&old_dir, &pulls_dir.join(number.to_string()))
@@ -531,11 +542,12 @@ async fn save_pulls(
         let kind = remote.kind;
         let pr_dir = pulls_dir.join(number.to_string());
         let sem = sem.clone();
+        let mirror = mirror.to_path_buf();
         set.spawn(async move {
             let _permit = sem.acquire_owned().await;
             match kind {
                 ForgeKind::GitLab => save_merge_request(&api, &base, number, &pr_dir).await,
-                _ => save_pull(&api, kind, &base, number, &pr_dir).await,
+                _ => save_pull(&api, kind, &base, number, &pr_dir, &mirror).await,
             }
         });
     }
@@ -608,6 +620,7 @@ async fn save_pull(
     base: &str,
     n: u64,
     dir: &Path,
+    mirror: &Path,
 ) -> Result<Vec<String>> {
     tokio::fs::create_dir_all(dir).await?;
     let mut warnings = Vec::new();
@@ -649,11 +662,26 @@ async fn save_pull(
     let commits = match api.get_all(&commits_path).await {
         Ok(c) => c,
         Err(e) => {
-            warnings.push(format!(
-                "PR #{n}: the server couldn't list its commits ({}); its code is still in the bundle",
-                short_error(&e)
-            ));
-            Vec::new()
+            // The server already retried a few times. Rebuild the list from the
+            // PR's commits in the history instead; full error only in the log.
+            crate::warn_line!("PR #{n}: commit list failed: {e:#}");
+            match local_pr_commits(mirror, n, &pull).await {
+                Ok(c) => {
+                    warnings.push(format!(
+                        "PR #{n}: server error ({}) listing commits, rebuilt from the history",
+                        short_error(&e)
+                    ));
+                    c
+                }
+                Err(e2) => {
+                    crate::warn_line!("PR #{n}: rebuilding the commit list failed: {e2:#}");
+                    warnings.push(format!(
+                        "PR #{n}: server error ({}) listing commits; its code is in the bundle",
+                        short_error(&e)
+                    ));
+                    Vec::new()
+                }
+            }
         }
     };
     let diff = if kind == ForgeKind::Gitea {
@@ -677,7 +705,22 @@ async fn save_pull(
                 "PR #{n}: diff too large for GitHub to send; saved files.json instead (code is in the bundle)"
             ));
         }
-        Err(e) => warnings.push(format!("PR #{n}: diff not saved ({})", short_error(&e))),
+        Err(e) => {
+            crate::warn_line!("PR #{n}: diff failed: {e:#}");
+            match local_pr_diff(mirror, n, &pull).await {
+                Ok(d) => {
+                    tokio::fs::write(dir.join("diff.patch"), d).await?;
+                    warnings.push(format!(
+                        "PR #{n}: server error ({}) for the diff, rebuilt from the history",
+                        short_error(&e)
+                    ));
+                }
+                Err(_) => warnings.push(format!(
+                    "PR #{n}: diff not saved ({}); its code is in the bundle",
+                    short_error(&e)
+                )),
+            }
+        }
     }
     write_json(&dir.join("pull.json"), &pull).await?;
     write_json(&dir.join("comments.json"), &Value::Array(comments.clone())).await?;
@@ -691,6 +734,62 @@ async fn save_pull(
     let md = conversation_markdown(&pull, &comments, &reviews, &review_comments);
     tokio::fs::write(dir.join("conversation.md"), md).await?;
     Ok(warnings)
+}
+
+/// The commit a PR starts from: its merge base if the server gave one, else
+/// its base commit, else the base branch.
+fn pr_base(pull: &Value) -> String {
+    pull["merge_base"]
+        .as_str()
+        .or(pull["base"]["sha"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "refs/heads/{}",
+                pull["base"]["ref"].as_str().unwrap_or("main")
+            )
+        })
+}
+
+/// A PR's commits read from the local history (`base..refs/pull/N/head`),
+/// in the same shape the API uses (sha, commit.author, commit.message).
+async fn local_pr_commits(mirror: &Path, n: u64, pull: &Value) -> Result<Vec<Value>> {
+    let range = format!("{}..refs/pull/{n}/head", pr_base(pull));
+    let out = git::run(
+        &[
+            "log",
+            "--reverse",
+            "--format=%H%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%cI%x1f%B%x1e",
+            &range,
+        ],
+        Some(mirror),
+        None,
+    )
+    .await?;
+    Ok(out
+        .split('\u{1e}')
+        .filter_map(|rec| {
+            let f: Vec<&str> = rec.trim_start_matches('\n').splitn(8, '\u{1f}').collect();
+            if f.len() < 8 {
+                return None;
+            }
+            Some(json!({
+                "sha": f[0],
+                "commit": {
+                    "author": {"name": f[1], "email": f[2], "date": f[3]},
+                    "committer": {"name": f[4], "email": f[5], "date": f[6]},
+                    "message": f[7].trim_end(),
+                },
+                "source": "rebuilt from the git history by gh-backup",
+            }))
+        })
+        .collect())
+}
+
+/// A PR's diff from the local history (`git diff base...refs/pull/N/head`).
+async fn local_pr_diff(mirror: &Path, n: u64, pull: &Value) -> Result<String> {
+    let range = format!("{}...refs/pull/{n}/head", pr_base(pull));
+    git::run(&["diff", &range], Some(mirror), None).await
 }
 
 /// Saves one GitLab merge request: details, notes (comments), commits and diff.

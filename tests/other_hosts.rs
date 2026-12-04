@@ -38,7 +38,14 @@ fn make_bare_repo(root: &Path) -> std::path::PathBuf {
     git(&work, &["tag", "v1.0"]);
     std::fs::write(work.join("a.txt"), "two").unwrap();
     git(&work, &["commit", "-qam", "second"]);
-    git(&work, &["update-ref", "refs/pull/1/head", "HEAD~1"]);
+    // A PR branch off the first commit, kept only as refs/pull/1/head.
+    git(&work, &["checkout", "-q", "-b", "fix", "HEAD~1"]);
+    std::fs::write(work.join("b.txt"), "fix").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-qm", "fix the thing"]);
+    git(&work, &["update-ref", "refs/pull/1/head", "fix"]);
+    git(&work, &["checkout", "-q", "main"]);
+    git(&work, &["branch", "-q", "-D", "fix"]);
     let bare = root.join("bare.git");
     git(root, &["clone", "-q", "--mirror", "work", "bare.git"]);
     git(&bare, &["update-server-info"]);
@@ -141,12 +148,12 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
         ]),
     )
     .await;
-    get(
-        &srv,
-        &format!("{api}/pulls/1/commits"),
-        json!([{"sha": "abc"}]),
-    )
-    .await;
+    // Forgejo answers 500 for some PRs' commit lists: rebuilt from the history.
+    Mock::given(method("GET"))
+        .and(path(format!("{api}/pulls/1/commits")))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": ""})))
+        .mount(&srv)
+        .await;
     Mock::given(method("GET"))
         .and(path(format!("{api}/pulls/1.diff")))
         .respond_with(ResponseTemplate::new(200).set_body_string("diff --git a/a.txt b/a.txt\n"))
@@ -207,6 +214,14 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
     assert!(conv.contains("@carol reviewed: request changes"), "{conv}");
     assert!(conv.contains("`a.txt:1`"), "{conv}");
     assert!(dir.join("pulls/1/diff.patch").exists());
+    let commits = std::fs::read_to_string(dir.join("pulls/1/commits.json")).unwrap();
+    assert!(commits.contains("fix the thing"), "{commits}");
+    let w = manifest["warnings"].to_string();
+    assert!(
+        w.contains("PR #1: server error (HTTP 500") && w.contains("rebuilt from the history"),
+        "{w}"
+    );
+    assert!(!w.contains("http"), "short warning, no URL: {w}");
     let seen = seen.lock().unwrap().clone();
     assert!(
         seen.iter().any(

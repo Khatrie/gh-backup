@@ -949,7 +949,17 @@ impl App {
                         );
                     });
                     for w in &b.warnings {
-                        ui.label(RichText::new(format!("⚠ {w}")).color(AMBER));
+                        // Older backups stored long server errors; keep the
+                        // panel tidy and put the full text on hover.
+                        let short: String = w.lines().next().unwrap_or("").chars().take(110).collect();
+                        let cut = short.len() < w.len();
+                        let r = ui.label(
+                            RichText::new(format!("⚠ {short}{}", if cut { "…" } else { "" }))
+                                .color(AMBER),
+                        );
+                        if cut {
+                            r.on_hover_text(w);
+                        }
                     }
                 }
                 None => {
