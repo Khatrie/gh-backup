@@ -110,7 +110,8 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
         "number": 1, "title": "Fix it", "state": "open", "merged_at": null,
         "user": {"login": "alice"}, "body": "please merge",
         "head": {"ref": "fix", "label": "fix", "sha": "abc"}, "base": {"ref": "main"},
-        "created_at": "2026-12-01T00:00:00Z", "html_url": format!("{base}/leonida/mandy/pulls/1")
+        "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z",
+        "html_url": format!("{base}/leonida/mandy/pulls/1")
     });
     get(&srv, &format!("{api}/pulls"), json!([pr.clone()])).await;
     get(&srv, &format!("{api}/pulls/1"), pr).await;
@@ -206,7 +207,7 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
     assert!(conv.contains("@carol reviewed: request changes"), "{conv}");
     assert!(conv.contains("`a.txt:1`"), "{conv}");
     assert!(dir.join("pulls/1/diff.patch").exists());
-    let seen = seen.lock().unwrap();
+    let seen = seen.lock().unwrap().clone();
     assert!(
         seen.iter().any(
             |p| matches!(p, Some((2, ph, Some(f))) if ph.contains("pull requests") && *f >= 1.0)
@@ -233,6 +234,78 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
     let heads = String::from_utf8_lossy(&heads.stdout);
     assert!(heads.contains("refs/pull/1/head"), "{heads}");
     assert!(heads.contains("refs/tags/v1.0"), "{heads}");
+
+    // Second run, nothing changed: nothing is downloaded.
+    let count =
+        |reqs: &[wiremock::Request], p: &str| reqs.iter().filter(|r| r.url.path() == p).count();
+    let before = srv.received_requests().await.unwrap();
+    let mut unchanged = None;
+    assert!(
+        runner::backup_one(&cfg, &repo, &out, &mut |e| {
+            if let Event::BackupDone { summary, .. } = e {
+                unchanged = Some(summary.unchanged)
+            }
+        })
+        .await
+    );
+    assert_eq!(unchanged, Some(true));
+    let after = srv.received_requests().await.unwrap();
+    let pr_path = format!("{api}/pulls/1");
+    assert_eq!(count(&after, &pr_path), count(&before, &pr_path));
+    assert_eq!(
+        count(&after, "/attachments/x"),
+        count(&before, "/attachments/x")
+    );
+    let m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+    assert!(m["up_to_date_at"].is_string());
+
+    // Third run, the PR got a new comment: only that PR is downloaded again;
+    // the release file is reused and the history comes from the old bundle.
+    let mut pr2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("pulls/1/pull.json")).unwrap())
+            .unwrap();
+    pr2["updated_at"] = json!("2026-12-05T00:00:00Z");
+    Mock::given(method("GET"))
+        .and(path(format!("{api}/pulls")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([pr2])))
+        .with_priority(1)
+        .mount(&srv)
+        .await;
+    let before = srv.received_requests().await.unwrap();
+    let mut unchanged = None;
+    assert!(
+        runner::backup_one(&cfg, &repo, &out, &mut |e| {
+            if let Event::BackupDone { summary, .. } = e {
+                unchanged = Some(summary.unchanged)
+            }
+        })
+        .await
+    );
+    assert_eq!(unchanged, Some(false));
+    let after = srv.received_requests().await.unwrap();
+    assert_eq!(count(&after, &pr_path), count(&before, &pr_path) + 1);
+    assert_eq!(
+        count(&after, "/attachments/x"),
+        count(&before, "/attachments/x")
+    );
+    assert_eq!(
+        std::fs::read(dir.join("releases/v1.0/assets/Setup.exe")).unwrap(),
+        b"MZ-binary"
+    );
+    let heads = Command::new("git")
+        .args([
+            "bundle",
+            "list-heads",
+            dir.join("repo.bundle").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let heads = String::from_utf8_lossy(&heads.stdout);
+    assert!(
+        heads.contains("refs/pull/1/head") && heads.contains("refs/heads/main"),
+        "{heads}"
+    );
 }
 
 #[tokio::test]

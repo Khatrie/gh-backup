@@ -169,6 +169,12 @@ fn print_event(e: Event) {
         Event::Checked { .. } | Event::BackupStarted { .. } => {}
         Event::Skipped { repo, why } => println!("[{repo}] skipped, last backup kept: {why}"),
         Event::Frozen { repo } => println!("[{repo}] frozen, last backup kept"),
+        Event::BackupDone { repo, summary: s } if s.unchanged => {
+            println!(
+                "[{repo}] unchanged since the last backup, nothing downloaded -> {}",
+                s.path.display()
+            );
+        }
         Event::BackupDone { repo, summary: s } => {
             println!(
                 "[{repo}] done: {} branches, {} tags, {} pull requests, {} releases ({} files) -> {}",

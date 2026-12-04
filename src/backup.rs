@@ -24,6 +24,9 @@ pub struct Summary {
     pub releases: usize,
     pub release_files: usize,
     pub warnings: Vec<String>,
+    /// Nothing changed since the last backup, so nothing was downloaded and
+    /// the backup on disk was kept as it is.
+    pub unchanged: bool,
 }
 
 pub async fn backup_repo(remote: &Remote, backup_root: &Path) -> Result<Summary> {
@@ -32,13 +35,37 @@ pub async fn backup_repo(remote: &Remote, backup_root: &Path) -> Result<Summary>
         .await
         .with_context(|| format!("could not create backup folder {}", backup_root.display()))?;
     let final_dir = backup_root.join(repo.dir_name());
+
+    // Has anything changed since the last backup?
+    let survey = crate::incremental::survey(remote).await?;
+    let fingerprint = survey.fingerprint(remote.kind);
+    let previous = read_manifest(&final_dir).ok();
+    if let Some(m) = &previous
+        && m["fingerprint"].as_str() == Some(fingerprint.as_str())
+    {
+        crate::say!("[{repo}] unchanged since the last backup; nothing downloaded");
+        mark_up_to_date(&final_dir, m)?;
+        let n = |k: &str| m[k].as_u64().unwrap_or(0) as usize;
+        return Ok(Summary {
+            path: final_dir,
+            branches: n("branches"),
+            tags: n("tags"),
+            pulls: n("pull_requests"),
+            releases: n("releases"),
+            release_files: n("release_files"),
+            warnings: Vec::new(),
+            unchanged: true,
+        });
+    }
+    let previous_dir = previous.is_some().then_some(final_dir.as_path());
+
     let partial = backup_root.join(format!(".{}.partial", repo.dir_name()));
     if partial.exists() {
         tokio::fs::remove_dir_all(&partial).await?;
     }
     tokio::fs::create_dir_all(&partial).await?;
 
-    let result = build_backup(remote, &partial).await;
+    let result = build_backup(remote, &survey, &fingerprint, previous_dir, &partial).await;
     match result {
         Ok(summary) => {
             swap_into_place(&partial, &final_dir).await?;
@@ -73,49 +100,38 @@ async fn swap_into_place(partial: &Path, final_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
+/// Updates the manifest of a backup that is still current (nothing changed).
+fn mark_up_to_date(dir: &Path, manifest: &Value) -> Result<()> {
+    let mut m = manifest.clone();
+    m["up_to_date_at"] = json!(now_rfc3339());
+    let tmp = dir.join("manifest.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&m)?)?;
+    std::fs::rename(&tmp, dir.join("manifest.json"))?;
+    Ok(())
+}
+
+async fn build_backup(
+    remote: &Remote,
+    survey: &crate::incremental::Survey,
+    fingerprint: &str,
+    previous: Option<&Path>,
+    dir: &Path,
+) -> Result<Summary> {
     let repo = &remote.repo;
     let mut warnings = Vec::new();
     let started = now_rfc3339();
 
-    // Repository details. This also confirms the repo is reachable.
-    let meta = match &remote.api {
-        Some(api) => {
-            crate::say!("[{repo}] reading repository details");
-            api.get_json(&remote.repo_path())
-                .await
-                .context("could not read repository details")?
-        }
-        None => json!({ "clone_url": repo.clone_url(), "web_url": repo.web_url() }),
-    };
-    let info = RepoInfo::from_meta(remote.kind, &meta);
-    write_json(&dir.join("repo.json"), &meta).await?;
+    let meta = &survey.meta;
+    let info = RepoInfo::from_meta(remote.kind, meta);
+    write_json(&dir.join("repo.json"), meta).await?;
 
-    // Git history: mirror clone, then pack into a single bundle file.
-    crate::say!("[{repo}] cloning full git history");
+    // Git history: a mirror (started from the previous bundle when there is
+    // one, so only new commits are downloaded), packed into one bundle file.
     let mirror = dir.join("mirror.git");
-    let mirror_s = mirror.to_string_lossy().to_string();
     let steps: u8 = if remote.api.is_some() { 3 } else { 1 };
     let key = repo.key();
     report(&key, 1, steps, "Connecting", None, String::new());
-    git::run_with_progress(
-        &[
-            "clone",
-            "--mirror",
-            "--progress",
-            &repo.clone_url(),
-            &mirror_s,
-        ],
-        None,
-        remote.git_auth.as_ref(),
-        &mut |line| {
-            if let Some((phase, frac, detail)) = crate::log::parse_git_progress(line) {
-                report(&key, 1, steps, &phase, Some(frac), detail);
-            }
-        },
-    )
-    .await
-    .context("git clone failed")?;
+    fetch_history(remote, previous, &mirror, steps).await?;
     report(&key, 1, steps, "Packing history", None, String::new());
 
     // Read the ref names from the files rather than with `git for-each-ref`:
@@ -180,9 +196,18 @@ async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
     tokio::fs::create_dir_all(&pulls_dir).await?;
     let (pull_count, rel) = match &remote.api {
         Some(api) => {
-            let n = save_pulls(remote, api, &pulls_dir, &mut warnings).await?;
+            let n = save_pulls(
+                remote,
+                api,
+                &survey.pulls,
+                previous,
+                &pulls_dir,
+                &mut warnings,
+            )
+            .await?;
             crate::say!("[{repo}] saving releases");
-            let rel = crate::releases::save_releases(remote, dir).await?;
+            let rel =
+                crate::releases::save_release_list(remote, &survey.releases, previous, dir).await?;
             (n, rel)
         }
         None => {
@@ -225,6 +250,7 @@ async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
         "release_files": rel.assets,
         "release_bytes": rel.bytes,
         "warnings": warnings,
+        "fingerprint": fingerprint,
     });
     write_json(&dir.join("manifest.json"), &manifest).await?;
     tokio::fs::write(
@@ -245,7 +271,91 @@ async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
         releases: rel.releases,
         release_files: rel.assets,
         warnings,
+        unchanged: false,
     })
+}
+
+/// Fills `mirror` with the repo's history. With a previous backup, its
+/// bundle is unpacked first and only what's new is fetched; otherwise (or if
+/// that fails) the whole history is cloned.
+async fn fetch_history(
+    remote: &Remote,
+    previous: Option<&Path>,
+    mirror: &Path,
+    steps: u8,
+) -> Result<()> {
+    let repo = &remote.repo;
+    let key = repo.key();
+    let mirror_s = mirror.to_string_lossy().to_string();
+    let url = repo.clone_url();
+    let mut on_progress = |line: &str| {
+        if let Some((phase, frac, detail)) = crate::log::parse_git_progress(line) {
+            report(&key, 1, steps, &phase, Some(frac), detail);
+        }
+    };
+
+    if let Some(prev_bundle) = previous.map(|p| p.join(BUNDLE)).filter(|b| b.exists()) {
+        crate::say!("[{repo}] starting from the previous backup, fetching only what's new");
+        report(
+            &key,
+            1,
+            steps,
+            "Unpacking the previous backup",
+            None,
+            String::new(),
+        );
+        let seeded = async {
+            git::run(
+                &[
+                    "clone",
+                    "--mirror",
+                    "--quiet",
+                    &prev_bundle.to_string_lossy(),
+                    &mirror_s,
+                ],
+                None,
+                None,
+            )
+            .await?;
+            git::run_with_progress(
+                &[
+                    "fetch",
+                    "--prune",
+                    "--progress",
+                    &url,
+                    "+refs/heads/*:refs/heads/*",
+                    "+refs/tags/*:refs/tags/*",
+                    "+refs/pull/*/head:refs/pull/*/head",
+                    "+refs/merge-requests/*/head:refs/merge-requests/*/head",
+                ],
+                Some(mirror),
+                remote.git_auth.as_ref(),
+                &mut on_progress,
+            )
+            .await
+        }
+        .await;
+        match seeded {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                crate::warn_line!(
+                    "[{repo}] couldn't update from the previous backup ({e:#}); downloading the full history"
+                );
+                let _ = tokio::fs::remove_dir_all(mirror).await;
+            }
+        }
+    }
+
+    crate::say!("[{repo}] cloning full git history");
+    git::run_with_progress(
+        &["clone", "--mirror", "--progress", &url, &mirror_s],
+        None,
+        remote.git_auth.as_ref(),
+        &mut on_progress,
+    )
+    .await
+    .context("git clone failed")?;
+    Ok(())
 }
 
 /// "HTTP 500 Internal Server Error" for a server error, else the error text.
@@ -319,39 +429,63 @@ impl RepoInfo {
 async fn save_pulls(
     remote: &Remote,
     api: &GitHub,
+    list: &[Value],
+    previous: Option<&Path>,
     pulls_dir: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<usize> {
     let repo = &remote.repo;
     let word = remote.kind.pr_word();
-    crate::say!("[{repo}] listing {word}");
     let key = repo.key();
-    report(&key, 2, 3, &format!("Listing {word}"), None, String::new());
     let base = remote.repo_path();
-    let list_path = match remote.kind {
-        ForgeKind::GitLab => {
-            format!("{base}/merge_requests?state=all&order_by=created_at&sort=asc")
-        }
-        ForgeKind::Gitea => format!("{base}/pulls?state=all&sort=oldest"),
-        _ => format!("{base}/pulls?state=all&sort=created&direction=asc"),
-    };
-    let list = api
-        .get_all(&list_path)
-        .await
-        .with_context(|| format!("could not list {word}"))?;
-    crate::say!("[{repo}] saving {} {word}", list.len());
-
     let number_key = if remote.kind == ForgeKind::GitLab {
         "iid"
     } else {
         "number"
     };
-    let sem = Arc::new(Semaphore::new(PR_CONCURRENCY));
-    let mut set = JoinSet::new();
-    for pr in &list {
+
+    // PRs whose updated_at is the same as in the previous backup are copied
+    // from it instead of downloaded again.
+    let old_updated: std::collections::HashMap<u64, String> = previous
+        .and_then(|p| std::fs::read_to_string(p.join("pulls/index.json")).ok())
+        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| Some((e["number"].as_u64()?, e["updated_at"].as_str()?.to_string())))
+        .collect();
+    let mut reused = 0usize;
+    let mut to_fetch = Vec::new();
+    for pr in list {
         let number = pr[number_key]
             .as_u64()
             .context("pull request without a number")?;
+        let same = pr["updated_at"]
+            .as_str()
+            .is_some_and(|u| old_updated.get(&number).map(String::as_str) == Some(u));
+        let old_dir = previous.map(|p| p.join("pulls").join(number.to_string()));
+        if same
+            && let Some(old_dir) = old_dir.filter(|d| d.is_dir())
+            && crate::incremental::link_or_copy_dir(&old_dir, &pulls_dir.join(number.to_string()))
+                .is_ok()
+        {
+            reused += 1;
+        } else {
+            to_fetch.push(number);
+        }
+    }
+    if reused > 0 {
+        crate::say!(
+            "[{repo}] {reused} {word} unchanged (copied from the last backup), {} to download",
+            to_fetch.len()
+        );
+    } else {
+        crate::say!("[{repo}] saving {} {word}", list.len());
+    }
+    let total = to_fetch.len();
+
+    let sem = Arc::new(Semaphore::new(PR_CONCURRENCY));
+    let mut set = JoinSet::new();
+    for number in to_fetch {
         let api = api.clone();
         let base = base.clone();
         let kind = remote.kind;
@@ -374,11 +508,15 @@ async fn save_pulls(
             2,
             3,
             &format!("Saving {word}"),
-            Some(done as f32 / list.len().max(1) as f32),
-            format!("{done} / {}", list.len()),
+            Some(done as f32 / total.max(1) as f32),
+            if reused > 0 {
+                format!("{done} / {total} changed ({reused} unchanged)")
+            } else {
+                format!("{done} / {total}")
+            },
         );
         if done % 25 == 0 {
-            crate::say!("[{repo}]   {done}/{} {word} saved", list.len());
+            crate::say!("[{repo}]   {done}/{total} {word} saved");
         }
     }
     let index: Vec<Value> = list.iter().map(|pr| index_entry(remote.kind, pr)).collect();
@@ -404,6 +542,7 @@ fn index_entry(kind: ForgeKind, pr: &Value) -> Value {
             "head": pr["source_branch"],
             "head_sha": pr["sha"],
             "created_at": pr["created_at"],
+            "updated_at": pr["updated_at"],
         });
     }
     json!({
@@ -417,6 +556,7 @@ fn index_entry(kind: ForgeKind, pr: &Value) -> Value {
         "head": pr["head"]["ref"],
         "head_sha": pr["head"]["sha"],
         "created_at": pr["created_at"],
+        "updated_at": pr["updated_at"],
     })
 }
 

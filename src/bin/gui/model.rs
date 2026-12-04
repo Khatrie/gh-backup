@@ -32,6 +32,8 @@ pub struct Row {
 
 pub struct BackupInfo {
     pub finished_at: Option<DateTime<Utc>>,
+    /// Last time a backup run found nothing had changed since `finished_at`.
+    pub up_to_date_at: Option<DateTime<Utc>>,
     pub branches: u64,
     pub tags: u64,
     pub pulls: u64,
@@ -103,6 +105,10 @@ fn read_backup(dir: &Path) -> Option<BackupInfo> {
     let s = |k: &str| m[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
     Some(BackupInfo {
         finished_at: m["finished_at"]
+            .as_str()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc)),
+        up_to_date_at: m["up_to_date_at"]
             .as_str()
             .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
             .map(|t| t.with_timezone(&Utc)),

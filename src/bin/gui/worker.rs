@@ -274,6 +274,13 @@ fn handle_event(e: Event, send: &(dyn Fn(Msg) + Sync)) {
         Event::BackupDone { repo, summary: s } => {
             send(Msg::Busy(repo.key(), None));
             send(Msg::BackupResult(repo.key(), Ok(())));
+            if s.unchanged {
+                send(Msg::Log(
+                    Level::Good,
+                    format!("{repo} is unchanged since the last backup; nothing downloaded"),
+                ));
+                return;
+            }
             send(Msg::Log(
                 Level::Good,
                 format!(

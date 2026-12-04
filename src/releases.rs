@@ -52,15 +52,50 @@ fn safe_file_name(name: &str) -> String {
 /// Saves every release into `dir/releases/<tag>/` with `release.json` and its
 /// files under `assets/`. `releases/index.json` lists them all.
 pub async fn save_releases(remote: &Remote, dir: &Path) -> Result<Saved> {
-    let repo = &remote.repo;
     let Some(gh) = &remote.api else {
-        anyhow::bail!("no API for {repo}");
+        anyhow::bail!("no API for {}", remote.repo);
     };
     let list = gh
         .get_all(&format!("{}/releases", remote.repo_path()))
         .await
         .context("could not list releases")?;
+    save_release_list(remote, &list, None, dir).await
+}
+
+/// Like [`save_releases`] with the list already read. Files whose release
+/// and size match the `previous` backup are copied from it, not downloaded.
+pub async fn save_release_list(
+    remote: &Remote,
+    list: &[Value],
+    previous: Option<&Path>,
+    dir: &Path,
+) -> Result<Saved> {
+    let repo = &remote.repo;
+    let Some(gh) = &remote.api else {
+        anyhow::bail!("no API for {repo}");
+    };
     let list: Vec<Value> = list.iter().map(|r| normalize(remote.kind, r)).collect();
+    // The previous backup's releases by tag: (folder, release.json).
+    let old: std::collections::HashMap<String, (std::path::PathBuf, Value)> = previous
+        .and_then(|p| {
+            let text = std::fs::read_to_string(p.join("releases/index.json")).ok()?;
+            let index: Vec<Value> = serde_json::from_str(&text).ok()?;
+            Some(
+                index
+                    .iter()
+                    .filter_map(|e| {
+                        let folder = p.join("releases").join(e["folder"].as_str()?);
+                        let rel: Value = serde_json::from_str(
+                            &std::fs::read_to_string(folder.join("release.json")).ok()?,
+                        )
+                        .ok()?;
+                        Some((e["tag_name"].as_str()?.to_string(), (folder, rel)))
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    let mut reused_files = 0usize;
     let root = dir.join("releases");
     tokio::fs::create_dir_all(&root).await?;
     let mut saved = Saved {
@@ -118,8 +153,36 @@ pub async fn save_releases(remote: &Remote, dir: &Path) -> Result<Saved> {
                 assets.len()
             );
         }
+        let old_rel = rel["tag_name"].as_str().and_then(|t| old.get(t));
         for a in &assets {
             let name = safe_file_name(a["name"].as_str().unwrap_or("asset"));
+            // Same file as last time? (same name and id, and same size or link)
+            if let Some((old_folder, old_json)) = old_rel {
+                let old_file = old_folder.join("assets").join(&name);
+                let same = old_json["assets"].as_array().is_some_and(|olds| {
+                    olds.iter().any(|o| {
+                        o["name"] == a["name"]
+                            && o["id"] == a["id"]
+                            && o["size"] == a["size"]
+                            && o["url"] == a["url"]
+                            && o["updated_at"] == a["updated_at"]
+                    })
+                });
+                let size_ok = std::fs::metadata(&old_file)
+                    .is_ok_and(|m| a["size"].as_u64().is_none_or(|s| s == m.len()));
+                if same
+                    && size_ok
+                    && crate::incremental::link_or_copy(&old_file, &adir.join(&name)).is_ok()
+                {
+                    let n = std::fs::metadata(&old_file).map(|m| m.len()).unwrap_or(0);
+                    file_no += 1;
+                    reused_files += 1;
+                    saved.assets += 1;
+                    saved.bytes += n;
+                    bytes_before += n;
+                    continue;
+                }
+            }
             // GitHub: API url (needs the octet-stream Accept). Gitea/Forgejo:
             // browser_download_url. GitLab links: direct_asset_url or url.
             let url = a["url"]
@@ -169,6 +232,11 @@ pub async fn save_releases(remote: &Remote, dir: &Path) -> Result<Saved> {
             "published_at": rel["published_at"],
             "assets": assets.iter().map(|a| a["name"].clone()).collect::<Vec<_>>(),
         }));
+    }
+    if reused_files > 0 {
+        crate::say!(
+            "[{repo}] {reused_files} release files unchanged (copied from the last backup)"
+        );
     }
     tokio::fs::write(
         root.join("index.json"),

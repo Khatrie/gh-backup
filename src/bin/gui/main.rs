@@ -707,9 +707,24 @@ impl App {
                     });
                     let failed = self.failed.get(&key);
                     tr.col(|ui| {
-                        match row.backup.as_ref().and_then(|b| b.finished_at) {
+                        let current = row
+                            .backup
+                            .as_ref()
+                            .and_then(|b| b.up_to_date_at.max(b.finished_at));
+                        match current {
                             Some(t) => {
-                                ui.label(model::ago(t)).on_hover_text(model::exact(t));
+                                let mut hover = model::exact(t);
+                                if let Some(b) = &row.backup
+                                    && b.up_to_date_at.is_some_and(|u| Some(u) > b.finished_at)
+                                    && let Some(f) = b.finished_at
+                                {
+                                    hover = format!(
+                                        "Checked {}: nothing had changed since the backup taken {}",
+                                        model::exact(t),
+                                        model::exact(f)
+                                    );
+                                }
+                                ui.label(model::ago(t)).on_hover_text(hover);
                             }
                             None if row.backup.is_some() => {
                                 ui.label("yes");
@@ -904,6 +919,17 @@ impl App {
                         b.finished_at
                             .map(|t| format!("{} ({})", model::exact(t), model::ago(t))),
                     );
+                    if let Some(u) = b.up_to_date_at.filter(|u| Some(*u) > b.finished_at) {
+                        kv(
+                            ui,
+                            "Still current",
+                            Some(format!(
+                                "checked {} ({}), nothing had changed",
+                                model::exact(u),
+                                model::ago(u)
+                            )),
+                        );
+                    }
                     kv(ui, "Branches", Some(b.branches.to_string()));
                     kv(ui, "Tags", Some(b.tags.to_string()));
                     kv(ui, "Pull requests", Some(b.pulls.to_string()));
