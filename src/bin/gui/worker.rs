@@ -40,6 +40,10 @@ pub enum Msg {
     Log(Level, String),
     /// Job finished: reload what's on disk.
     Finished,
+    /// A backup ended: Ok, or the error. (key, result)
+    BackupResult(String, Result<(), String>),
+    /// A repo's backup progress (None: finished, remove the bar).
+    Progress(String, Option<gh_backup::log::Progress>),
     /// Result of a "Test" button in Settings.
     TestResult(TestKind, Result<String, String>),
 }
@@ -140,6 +144,14 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
                 gh_backup::log::Level::Warn => Level::Warn,
             };
             let _ = tx.send(Msg::Log(level, line.to_string()));
+            ctx.request_repaint();
+        });
+    }
+    {
+        let tx = msg_tx.clone();
+        let ctx = ctx.clone();
+        gh_backup::log::set_progress_sink(move |p, key| {
+            let _ = tx.send(Msg::Progress(key.to_string(), p.cloned()));
             ctx.request_repaint();
         });
     }
@@ -250,6 +262,7 @@ fn handle_event(e: Event, send: &(dyn Fn(Msg) + Sync)) {
         }
         Event::BackupDone { repo, summary: s } => {
             send(Msg::Busy(repo.key(), None));
+            send(Msg::BackupResult(repo.key(), Ok(())));
             send(Msg::Log(
                 Level::Good,
                 format!(
@@ -263,6 +276,7 @@ fn handle_event(e: Event, send: &(dyn Fn(Msg) + Sync)) {
         }
         Event::BackupFailed { repo, error } => {
             send(Msg::Busy(repo.key(), None));
+            send(Msg::BackupResult(repo.key(), Err(error.clone())));
             send(Msg::Log(
                 Level::Error,
                 format!("Backup of {repo} failed: {error}"),

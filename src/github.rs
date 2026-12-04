@@ -271,6 +271,17 @@ impl GitHub {
 
     /// Streams a file (e.g. a release asset) to disk. Returns the byte count.
     pub async fn download(&self, url: &str, dest: &std::path::Path) -> Result<u64> {
+        self.download_with_progress(url, dest, &mut |_, _| {}).await
+    }
+
+    /// Like [`download`](Self::download), calling `on_progress(bytes so far,
+    /// total if the server said)` as data arrives.
+    pub async fn download_with_progress(
+        &self,
+        url: &str,
+        dest: &std::path::Path,
+        on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+    ) -> Result<u64> {
         use tokio::io::AsyncWriteExt;
         let url = self.full_url(url);
         let mut resp = self
@@ -281,12 +292,15 @@ impl GitHub {
                 &Body::None,
             )
             .await?;
+        let total = resp.content_length();
         let tmp = dest.with_extension("part");
         let mut f = tokio::fs::File::create(&tmp).await?;
         let mut n = 0u64;
+        on_progress(0, total);
         while let Some(chunk) = resp.chunk().await.context("download interrupted")? {
             f.write_all(&chunk).await?;
             n += chunk.len() as u64;
+            on_progress(n, total);
         }
         f.flush().await?;
         drop(f);

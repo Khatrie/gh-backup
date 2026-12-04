@@ -56,6 +56,10 @@ struct App {
     worker: Worker,
     /// Repo key -> what's happening to it right now.
     busy: HashMap<String, &'static str>,
+    /// Backup progress per repo key, while a backup runs.
+    progress: HashMap<String, gh_backup::log::Progress>,
+    /// Repos whose latest backup attempt failed (this session): when, and why.
+    failed: HashMap<String, (chrono::DateTime<chrono::Utc>, String)>,
     /// Jobs sent to the worker and not finished yet.
     pending_jobs: usize,
     log: Vec<LogLine>,
@@ -79,6 +83,8 @@ impl App {
             cfg_arg,
             snap,
             busy: HashMap::new(),
+            progress: HashMap::new(),
+            failed: HashMap::new(),
             pending_jobs: 0,
             log: Vec::new(),
             selected: None,
@@ -238,6 +244,18 @@ impl App {
                     self.busy.remove(&key);
                 }
                 Msg::Log(l, t) => self.push_log(l, t),
+                Msg::Progress(key, Some(p)) => {
+                    self.progress.insert(key, p);
+                }
+                Msg::Progress(key, None) => {
+                    self.progress.remove(&key);
+                }
+                Msg::BackupResult(key, Ok(())) => {
+                    self.failed.remove(&key);
+                }
+                Msg::BackupResult(key, Err(e)) => {
+                    self.failed.insert(key, (chrono::Utc::now(), e));
+                }
                 Msg::TestResult(kind, res) => {
                     if let Some(f) = &mut self.settings {
                         let slot = match kind {
@@ -254,6 +272,7 @@ impl App {
                     self.pending_jobs = self.pending_jobs.saturating_sub(1);
                     if self.pending_jobs == 0 {
                         self.busy.clear();
+                        self.progress.clear();
                     }
                     self.reload();
                 }
@@ -656,7 +675,7 @@ impl App {
                     tr.col(|ui| {
                         ui.label(RichText::new(row.repo.to_string()).strong());
                     });
-                    tr.col(|ui| status_cell(ui, row, busy));
+                    tr.col(|ui| status_cell(ui, row, busy, self.progress.get(&key)));
                     tr.col(|ui| {
                         match row
                             .known
@@ -672,15 +691,25 @@ impl App {
                             }
                         }
                     });
-                    tr.col(|ui| match row.backup.as_ref().and_then(|b| b.finished_at) {
-                        Some(t) => {
-                            ui.label(model::ago(t)).on_hover_text(model::exact(t));
+                    let failed = self.failed.get(&key);
+                    tr.col(|ui| {
+                        match row.backup.as_ref().and_then(|b| b.finished_at) {
+                            Some(t) => {
+                                ui.label(model::ago(t)).on_hover_text(model::exact(t));
+                            }
+                            None if row.backup.is_some() => {
+                                ui.label("yes");
+                            }
+                            None => {
+                                ui.label(RichText::new("none yet").color(muted(ui)));
+                            }
                         }
-                        None if row.backup.is_some() => {
-                            ui.label("yes");
-                        }
-                        None => {
-                            ui.label(RichText::new("none yet").color(muted(ui)));
+                        if let Some((when, err)) = failed {
+                            ui.label(RichText::new("⚠ last try failed").color(RED))
+                                .on_hover_text(format!(
+                                    "The backup attempt {} failed, so the backup shown is the older one.\n\n{err}",
+                                    model::ago(*when)
+                                ));
                         }
                     });
                     tr.col(|ui| {
@@ -809,7 +838,10 @@ impl App {
             ui.add_space(10.0);
 
             section(ui, "Status");
-            status_cell(ui, row, busy);
+            status_cell(ui, row, busy, self.progress.get(&row.key()));
+            if let Some(p) = self.progress.get(&row.key()) {
+                progress_details(ui, p);
+            }
             if let Some(k) = &row.known {
                 ui.label(k.status.describe());
                 kv(
@@ -839,6 +871,17 @@ impl App {
             ui.add_space(10.0);
 
             section(ui, "Latest backup");
+            if let Some((when, err)) = self.failed.get(&row.key()) {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ The backup attempt {} failed. What's shown below is the previous good backup, which was kept.",
+                        model::ago(*when)
+                    ))
+                    .color(RED),
+                );
+                ui.label(RichText::new(err).small().color(RED));
+                ui.add_space(4.0);
+            }
             match &row.backup {
                 Some(b) => {
                     kv(
@@ -1029,7 +1072,27 @@ enum Action {
     AskRemove(RepoRef),
 }
 
-fn status_cell(ui: &mut Ui, row: &Row, busy: Option<&'static str>) {
+fn status_cell(
+    ui: &mut Ui,
+    row: &Row,
+    busy: Option<&'static str>,
+    progress: Option<&gh_backup::log::Progress>,
+) {
+    if let (Some(_), Some(p)) = (busy, progress) {
+        let text = match p.fraction {
+            Some(f) => format!("{}/{} {} {:.0}%", p.step, p.steps, p.phase, f * 100.0),
+            None => format!("{}/{} {}…", p.step, p.steps, p.phase),
+        };
+        let bar = egui::ProgressBar::new(p.fraction.unwrap_or(0.0))
+            .desired_width(ui.available_width().clamp(120.0, 260.0))
+            .text(RichText::new(text).small())
+            .animate(p.fraction.is_none());
+        let r = ui.add(bar);
+        if !p.detail.is_empty() {
+            r.on_hover_text(&p.detail);
+        }
+        return;
+    }
     if let Some(what) = busy {
         ui.spinner();
         ui.label(RichText::new(what).color(BLUE));
@@ -1055,6 +1118,22 @@ fn status_cell(ui: &mut Ui, row: &Row, busy: Option<&'static str>) {
     if row.frozen {
         ui.label(RichText::new("❄").color(BLUE))
             .on_hover_text("Frozen: backup isn't updated");
+    }
+}
+
+/// The larger progress view in the repo's details panel.
+fn progress_details(ui: &mut Ui, p: &gh_backup::log::Progress) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(format!("Step {} of {}: {}", p.step, p.steps, p.phase)).strong());
+    let mut bar = egui::ProgressBar::new(p.fraction.unwrap_or(0.0))
+        .desired_width(ui.available_width().min(420.0))
+        .animate(p.fraction.is_none());
+    if let Some(f) = p.fraction {
+        bar = bar.show_percentage().text(format!("{:.0}%", f * 100.0));
+    }
+    ui.add(bar);
+    if !p.detail.is_empty() {
+        ui.label(RichText::new(&p.detail).small().color(muted(ui)));
     }
 }
 

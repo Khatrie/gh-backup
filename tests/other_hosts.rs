@@ -165,6 +165,19 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
 
     let repo = RepoRef::parse(&format!("http://{host}/leonida/mandy")).unwrap();
     let cfg = Config::default();
+    // Progress-bar updates for this repo (the sink is shared by all tests).
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let seen = seen.clone();
+        let key = repo.key();
+        gh_backup::log::set_progress_sink(move |p, k| {
+            if k == key {
+                seen.lock()
+                    .unwrap()
+                    .push(p.map(|p| (p.step, p.phase.clone(), p.fraction)));
+            }
+        });
+    }
     let out = tmp.path().join("backups");
     let mut errors = Vec::new();
     let ok = runner::backup_one(&cfg, &repo, &out, &mut |e| {
@@ -193,6 +206,20 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
     assert!(conv.contains("@carol reviewed: request changes"), "{conv}");
     assert!(conv.contains("`a.txt:1`"), "{conv}");
     assert!(dir.join("pulls/1/diff.patch").exists());
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().any(
+            |p| matches!(p, Some((2, ph, Some(f))) if ph.contains("pull requests") && *f >= 1.0)
+        ),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(
+            |p| matches!(p, Some((3, ph, Some(f))) if ph.contains("release files") && *f >= 1.0)
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(seen.last(), Some(&None), "bar cleared at the end");
 
     // The bundle holds the PR head too.
     let heads = Command::new("git")

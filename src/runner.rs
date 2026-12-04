@@ -157,6 +157,7 @@ pub async fn backup_one(
         Ok(remote) => backup::backup_repo(&remote, backup_dir).await,
         Err(e) => Err(e.context(format!("could not reach {}", repo.host))),
     };
+    crate::log::progress_clear(&repo.key());
     match res {
         Ok(summary) => {
             on_event(Event::BackupDone {

@@ -83,8 +83,7 @@ pub async fn restore(
         )
         .await?;
         if opts.pr_branches || opts.recreate_prs {
-            let refs =
-                git::run(&["for-each-ref", "--format=%(refname)"], Some(&work), None).await?;
+            let refs = git::list_refs(&work)?.join("\n");
             for (prefix, spec) in [
                 ("refs/pull/", "refs/pull/*/head:refs/heads/pr/*"),
                 (

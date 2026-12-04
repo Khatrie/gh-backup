@@ -68,6 +68,32 @@ pub async fn save_releases(remote: &Remote, dir: &Path) -> Result<Saved> {
         assets: 0,
         bytes: 0,
     };
+    // Progress across all files: by bytes when sizes are known, else by count.
+    let key = repo.key();
+    let total_files: usize = list
+        .iter()
+        .map(|r| r["assets"].as_array().map_or(0, |a| a.len()))
+        .sum();
+    let total_bytes: u64 = list
+        .iter()
+        .flat_map(|r| r["assets"].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a["size"].as_u64())
+        .sum();
+    let started = std::time::Instant::now();
+    let mut bytes_before = 0u64;
+    let mut file_no = 0usize;
+    crate::backup::report(
+        &key,
+        3,
+        3,
+        "Saving releases",
+        if total_files == 0 {
+            Some(1.0)
+        } else {
+            Some(0.0)
+        },
+        String::new(),
+    );
     let mut index = Vec::new();
     let mut used = std::collections::HashSet::new();
     for rel in &list {
@@ -103,12 +129,36 @@ pub async fn save_releases(remote: &Remote, dir: &Path) -> Result<Saved> {
                 .or(a["direct_asset_url"].as_str())
                 .or(a["url"].as_str())
                 .context("release asset without url")?;
+            file_no += 1;
+            let label = format!("Downloading release files ({file_no} of {total_files})");
             let n = gh
-                .download(url, &adir.join(&name))
+                .download_with_progress(url, &adir.join(&name), &mut |got, size| {
+                    let so_far = bytes_before + got;
+                    let secs = started.elapsed().as_secs_f64().max(0.5);
+                    let speed = crate::log::human_bytes((so_far as f64 / secs) as u64);
+                    let (frac, detail) = if total_bytes > 0 {
+                        (
+                            so_far as f32 / total_bytes as f32,
+                            format!(
+                                "{} / {}, {speed}/s",
+                                crate::log::human_bytes(so_far),
+                                crate::log::human_bytes(total_bytes)
+                            ),
+                        )
+                    } else {
+                        let within = size.map_or(0.0, |s| got as f32 / s.max(1) as f32);
+                        (
+                            (file_no as f32 - 1.0 + within) / total_files.max(1) as f32,
+                            format!("{}, {speed}/s", crate::log::human_bytes(so_far)),
+                        )
+                    };
+                    crate::backup::report(&key, 3, 3, &label, Some(frac.min(1.0)), detail);
+                })
                 .await
                 .with_context(|| format!("could not download release file {name}"))?;
             saved.assets += 1;
             saved.bytes += n;
+            bytes_before += n;
         }
         index.push(json!({
             "folder": folder,

@@ -49,9 +49,7 @@ pub async fn backup_repo(remote: &Remote, backup_root: &Path) -> Result<Summary>
         }
         Err(e) => {
             let _ = tokio::fs::remove_dir_all(&partial).await;
-            Err(e.context(format!(
-                "backup of {repo} failed; the previous backup (if any) was kept"
-            )))
+            Err(e.context("the previous backup (if any) was kept"))
         }
     }
 }
@@ -97,20 +95,32 @@ async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
     crate::say!("[{repo}] cloning full git history");
     let mirror = dir.join("mirror.git");
     let mirror_s = mirror.to_string_lossy().to_string();
-    git::run(
-        &["clone", "--mirror", "--quiet", &repo.clone_url(), &mirror_s],
+    let steps: u8 = if remote.api.is_some() { 3 } else { 1 };
+    let key = repo.key();
+    report(&key, 1, steps, "Connecting", None, String::new());
+    git::run_with_progress(
+        &[
+            "clone",
+            "--mirror",
+            "--progress",
+            &repo.clone_url(),
+            &mirror_s,
+        ],
         None,
         remote.git_auth.as_ref(),
+        &mut |line| {
+            if let Some((phase, frac, detail)) = crate::log::parse_git_progress(line) {
+                report(&key, 1, steps, &phase, Some(frac), detail);
+            }
+        },
     )
     .await
     .context("git clone failed")?;
+    report(&key, 1, steps, "Packing history", None, String::new());
 
-    let refs = git::run(
-        &["for-each-ref", "--format=%(refname)"],
-        Some(&mirror),
-        None,
-    )
-    .await?;
+    // Read the ref names from the files rather than with `git for-each-ref`:
+    // one git process less, and that one failed without a message on Windows.
+    let refs = git::list_refs(&mirror)?.join("\n");
     let branches = refs
         .lines()
         .filter(|r| r.starts_with("refs/heads/"))
@@ -238,6 +248,34 @@ async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
     })
 }
 
+/// "HTTP 500 Internal Server Error" for a server error, else the error text.
+fn short_error(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<crate::github::HttpError>() {
+        Some(h) => format!("HTTP {}", h.status),
+        None => format!("{e:#}"),
+    }
+}
+
+/// Sends a progress update for this repo's backup (shown as a progress bar
+/// in the desktop app).
+pub(crate) fn report(
+    key: &str,
+    step: u8,
+    steps: u8,
+    phase: &str,
+    fraction: Option<f32>,
+    detail: String,
+) {
+    crate::log::progress(crate::log::Progress {
+        key: key.to_string(),
+        step,
+        steps,
+        phase: phase.to_string(),
+        fraction,
+        detail,
+    });
+}
+
 /// The repository details every host has, under their GitHub names.
 struct RepoInfo {
     canonical: String,
@@ -287,6 +325,8 @@ async fn save_pulls(
     let repo = &remote.repo;
     let word = remote.kind.pr_word();
     crate::say!("[{repo}] listing {word}");
+    let key = repo.key();
+    report(&key, 2, 3, &format!("Listing {word}"), None, String::new());
     let base = remote.repo_path();
     let list_path = match remote.kind {
         ForgeKind::GitLab => {
@@ -329,6 +369,14 @@ async fn save_pulls(
     while let Some(res) = set.join_next().await {
         warnings.extend(res??);
         done += 1;
+        report(
+            &key,
+            2,
+            3,
+            &format!("Saving {word}"),
+            Some(done as f32 / list.len().max(1) as f32),
+            format!("{done} / {}", list.len()),
+        );
         if done % 25 == 0 {
             crate::say!("[{repo}]   {done}/{} {word} saved", list.len());
         }
@@ -421,7 +469,10 @@ async fn save_pull(
     let commits = match api.get_all(&commits_path).await {
         Ok(c) => c,
         Err(e) => {
-            warnings.push(format!("PR #{n}: commit list not saved ({e})"));
+            warnings.push(format!(
+                "PR #{n}: the server couldn't list its commits ({}); its code is still in the bundle",
+                short_error(&e)
+            ));
             Vec::new()
         }
     };
@@ -446,7 +497,7 @@ async fn save_pull(
                 "PR #{n}: diff too large for GitHub to send; saved files.json instead (code is in the bundle)"
             ));
         }
-        Err(e) => warnings.push(format!("PR #{n}: diff not saved ({e})")),
+        Err(e) => warnings.push(format!("PR #{n}: diff not saved ({})", short_error(&e))),
     }
     write_json(&dir.join("pull.json"), &pull).await?;
     write_json(&dir.join("comments.json"), &Value::Array(comments.clone())).await?;
