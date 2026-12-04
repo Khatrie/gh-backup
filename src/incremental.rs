@@ -35,6 +35,12 @@ pub fn bundled_ref(name: &str) -> bool {
 
 pub async fn survey(remote: &Remote) -> Result<Survey> {
     let repo = &remote.repo;
+    let key = repo.key();
+    let steps = crate::backup::steps_for(remote);
+    let say = |phase: &str, frac: Option<f32>, detail: String| {
+        crate::backup::report(&key, 1, steps, phase, frac, detail)
+    };
+    say("Checking for changes", None, "repository details".into());
     let meta = match &remote.api {
         Some(api) => {
             crate::say!("[{repo}] reading repository details");
@@ -45,6 +51,7 @@ pub async fn survey(remote: &Remote) -> Result<Survey> {
         None => serde_json::json!({ "clone_url": repo.clone_url(), "web_url": repo.web_url() }),
     };
     crate::say!("[{repo}] reading branches and tags");
+    say("Checking for changes", None, "branches and tags".into());
     let out = crate::git::run(
         &["ls-remote", &repo.clone_url()],
         None,
@@ -74,9 +81,20 @@ pub async fn survey(remote: &Remote) -> Result<Survey> {
                 _ => format!("{base}/pulls?state=all&sort=created&direction=asc"),
             };
             let pulls = api
-                .get_all(&list_path)
+                .get_all_with_progress(&list_path, &mut |page, last, items| {
+                    let frac = last.map(|l| page as f32 / l.max(1) as f32);
+                    say(
+                        "Checking for changes",
+                        frac,
+                        match last {
+                            Some(l) => format!("{word}: page {page} of {l} ({items} so far)"),
+                            None => format!("{word}: {items} so far"),
+                        },
+                    );
+                })
                 .await
                 .with_context(|| format!("could not list {word}"))?;
+            say("Checking for changes", Some(1.0), "releases".into());
             let releases = api
                 .get_all(&format!("{base}/releases"))
                 .await

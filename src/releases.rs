@@ -119,8 +119,8 @@ pub async fn save_release_list(
     let mut file_no = 0usize;
     crate::backup::report(
         &key,
-        3,
-        3,
+        4,
+        4,
         "Saving releases",
         if total_files == 0 {
             Some(1.0)
@@ -215,7 +215,7 @@ pub async fn save_release_list(
                             format!("{}, {speed}/s", crate::log::human_bytes(so_far)),
                         )
                     };
-                    crate::backup::report(&key, 3, 3, &label, Some(frac.min(1.0)), detail);
+                    crate::backup::report(&key, 4, 4, &label, Some(frac.min(1.0)), detail);
                 })
                 .await
                 .with_context(|| format!("could not download release file {name}"))?;

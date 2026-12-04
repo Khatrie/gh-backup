@@ -210,14 +210,25 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
     let seen = seen.lock().unwrap().clone();
     assert!(
         seen.iter().any(
-            |p| matches!(p, Some((2, ph, Some(f))) if ph.contains("pull requests") && *f >= 1.0)
+            |p| matches!(p, Some((3, ph, Some(f))) if ph.contains("Saving pull requests") && *f >= 1.0)
         ),
         "{seen:?}"
     );
     assert!(
         seen.iter().any(
-            |p| matches!(p, Some((3, ph, Some(f))) if ph.contains("release files") && *f >= 1.0)
+            |p| matches!(p, Some((4, ph, Some(f))) if ph.contains("release files") && *f >= 1.0)
         ),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(
+            |p| matches!(p, Some((1, ph, Some(f))) if ph.contains("Checking for changes") && *f >= 1.0)
+        ),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|p| matches!(p, Some((2, ph, _)) if ph.contains("history"))),
         "{seen:?}"
     );
     assert_eq!(seen.last(), Some(&None), "bar cleared at the end");

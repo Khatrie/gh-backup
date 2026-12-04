@@ -344,10 +344,22 @@ impl GitHub {
 
     /// Follows `Link: rel="next"` headers and concatenates all array pages.
     pub async fn get_all(&self, path: &str) -> Result<Vec<Value>> {
+        self.get_all_with_progress(path, &mut |_, _, _| {}).await
+    }
+
+    /// Like [`get_all`](Self::get_all), calling `on_page(pages read, total
+    /// pages if the server says, items so far)` after each page.
+    pub async fn get_all_with_progress(
+        &self,
+        path: &str,
+        on_page: &mut (dyn FnMut(usize, Option<usize>, usize) + Send),
+    ) -> Result<Vec<Value>> {
         let sep = if path.contains('?') { '&' } else { '?' };
         // per_page: GitHub, GitLab. limit: Gitea/Forgejo (capped by the server, often 50).
         let mut url = Some(self.full_url(&format!("{path}{sep}per_page=100&limit=50")));
         let mut out = Vec::new();
+        let mut pages = 0usize;
+        let mut last_page = None;
         while let Some(u) = url.take() {
             let resp = self
                 .send(
@@ -358,13 +370,35 @@ impl GitHub {
                 )
                 .await?;
             url = next_link(resp.headers());
+            if last_page.is_none() {
+                last_page = last_page_number(resp.headers());
+            }
             match resp.json::<Value>().await? {
                 Value::Array(items) => out.extend(items),
                 other => bail!("expected a list from {u}, got: {other}"),
             }
+            pages += 1;
+            on_page(pages, last_page.map(|l| l.max(pages)), out.len());
         }
         Ok(out)
     }
+}
+
+/// The page number of the `Link: rel="last"` URL, i.e. how many pages there are.
+fn last_page_number(headers: &header::HeaderMap) -> Option<usize> {
+    let link = headers.get(header::LINK)?.to_str().ok()?;
+    let part = link.split(',').find(|p| p.contains("rel=\"last\""))?;
+    let url = part
+        .split(';')
+        .next()?
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>');
+    let query = url.split_once('?')?.1;
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("page="))
+        .and_then(|v| v.parse().ok())
 }
 
 fn next_link(headers: &header::HeaderMap) -> Option<String> {

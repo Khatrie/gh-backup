@@ -128,11 +128,11 @@ async fn build_backup(
     // Git history: a mirror (started from the previous bundle when there is
     // one, so only new commits are downloaded), packed into one bundle file.
     let mirror = dir.join("mirror.git");
-    let steps: u8 = if remote.api.is_some() { 3 } else { 1 };
+    let steps = steps_for(remote);
     let key = repo.key();
-    report(&key, 1, steps, "Connecting", None, String::new());
+    report(&key, 2, steps, "Connecting", None, String::new());
     fetch_history(remote, previous, &mirror, steps).await?;
-    report(&key, 1, steps, "Packing history", None, String::new());
+    report(&key, 2, steps, "Packing history", None, String::new());
 
     // Read the ref names from the files rather than with `git for-each-ref`:
     // one git process less, and that one failed without a message on Windows.
@@ -167,7 +167,7 @@ async fn build_backup(
         let mut args = vec![
             "bundle",
             "create",
-            "--quiet",
+            "--progress",
             &bundle_s,
             "--branches",
             "--tags",
@@ -178,9 +178,21 @@ async fn build_backup(
         if mr_heads > 0 {
             args.push("--glob=refs/merge-requests/*/head");
         }
-        git::run(&args, Some(&mirror), None)
-            .await
-            .context("git bundle create failed")?;
+        git::run_with_progress(&args, Some(&mirror), None, &mut |line| {
+            if let Some((_, frac, detail)) = crate::log::parse_git_progress(line) {
+                report(&key, 2, steps, "Packing history", Some(frac), detail);
+            }
+        })
+        .await
+        .context("git bundle create failed")?;
+        report(
+            &key,
+            2,
+            steps,
+            "Checking the new backup file",
+            None,
+            String::new(),
+        );
         git::run(
             &["bundle", "verify", "--quiet", &bundle_s],
             Some(&mirror),
@@ -290,7 +302,7 @@ async fn fetch_history(
     let url = repo.clone_url();
     let mut on_progress = |line: &str| {
         if let Some((phase, frac, detail)) = crate::log::parse_git_progress(line) {
-            report(&key, 1, steps, &phase, Some(frac), detail);
+            report(&key, 2, steps, &phase, Some(frac), detail);
         }
     };
 
@@ -298,23 +310,35 @@ async fn fetch_history(
         crate::say!("[{repo}] starting from the previous backup, fetching only what's new");
         report(
             &key,
-            1,
+            2,
             steps,
             "Unpacking the previous backup",
             None,
             String::new(),
         );
         let seeded = async {
-            git::run(
+            git::run_with_progress(
                 &[
                     "clone",
                     "--mirror",
-                    "--quiet",
+                    "--progress",
                     &prev_bundle.to_string_lossy(),
                     &mirror_s,
                 ],
                 None,
                 None,
+                &mut |line| {
+                    if let Some((_, frac, _)) = crate::log::parse_git_progress(line) {
+                        report(
+                            &key,
+                            2,
+                            steps,
+                            "Unpacking the previous backup",
+                            Some(frac),
+                            String::new(),
+                        );
+                    }
+                },
             )
             .await?;
             git::run_with_progress(
@@ -368,6 +392,12 @@ fn short_error(e: &anyhow::Error) -> String {
 
 /// Sends a progress update for this repo's backup (shown as a progress bar
 /// in the desktop app).
+/// How many progress steps a backup has: checking for changes, history,
+/// and (with an API) pull requests and releases.
+pub(crate) fn steps_for(remote: &Remote) -> u8 {
+    if remote.api.is_some() { 4 } else { 2 }
+}
+
 pub(crate) fn report(
     key: &str,
     step: u8,
@@ -455,7 +485,17 @@ async fn save_pulls(
         .collect();
     let mut reused = 0usize;
     let mut to_fetch = Vec::new();
-    for pr in list {
+    for (i, pr) in list.iter().enumerate() {
+        if i % 50 == 0 {
+            report(
+                &key,
+                3,
+                4,
+                &format!("Checking {word} against the last backup"),
+                Some(i as f32 / list.len().max(1) as f32),
+                format!("{i} / {}", list.len()),
+            );
+        }
         let number = pr[number_key]
             .as_u64()
             .context("pull request without a number")?;
@@ -505,8 +545,8 @@ async fn save_pulls(
         done += 1;
         report(
             &key,
-            2,
             3,
+            4,
             &format!("Saving {word}"),
             Some(done as f32 / total.max(1) as f32),
             if reused > 0 {

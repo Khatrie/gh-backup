@@ -131,6 +131,7 @@ pub fn parse_git_progress(line: &str) -> Option<(String, f32, String)> {
         "Resolving deltas" => "Unpacking history",
         "Counting objects" | "Enumerating objects" => "Server is preparing the history",
         "Compressing objects" => "Server is compressing the history",
+        "Writing objects" => "Packing history",
         _ => return None,
     };
     // "(123/456), 1.20 MiB | 300.00 KiB/s" -> "1.20 MiB, 300.00 KiB/s"
