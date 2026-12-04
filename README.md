@@ -33,7 +33,37 @@ write access to *Contents* (and *Pull requests* for `--recreate-prs`) on the new
 cargo build --release
 ```
 
-The program is `target/release/gh-backup` (`gh-backup.exe` on Windows).
+This builds two programs in `target/release/`:
+
+- `gh-backup-gui` (`gh-backup-gui.exe` on Windows): the desktop app.
+- `gh-backup` (`gh-backup.exe`): the command-line tool.
+
+To build only the command-line tool (no GUI libraries): `cargo build --release --no-default-features`.
+
+## Desktop app
+
+Run `gh-backup-gui`. It uses the same `gh-backup.toml`, backup folder and status
+file as the command-line tool, so you can use both. If there's no config file
+yet, adding the first repo creates one next to the program.
+
+- **Add a repo**: paste a GitHub link (or `owner/repo`) at the top and press Enter.
+- **Status** of every repo: Up, Down (not found / blocked / disabled), Moved, or
+  Not checked, with when it was last checked and when its status last changed.
+  All repos are checked when the app opens.
+- **Last backup**: when it was taken, its size, and (click a row) how many
+  branches, tags, pull requests and releases it holds.
+- **Freeze**: tick a repo's Freeze box to keep its current backup exactly as it
+  is. Frozen repos are still checked, and you still get a Discord alert if they
+  go down, but they aren't backed up again until you untick it.
+- **Check** / **Back up** / **Open** / **Remove** buttons on each row. Removing
+  a repo keeps its backup files unless you tick "Also delete its backup files".
+- **Back up all now** checks every repo, then backs up the ones that are up
+  and not frozen. Tick "Back up automatically" to repeat that every
+  `[monitor] interval_secs` while the app is open.
+- The Activity panel at the bottom shows what happened.
+
+The GitHub token, Discord bot and interval are still set in the config file
+(the **Config file** button opens it).
 
 ## Use
 

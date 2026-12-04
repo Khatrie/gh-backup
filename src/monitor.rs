@@ -61,7 +61,7 @@ impl RepoRef {
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
-    fn key(&self) -> String {
+    pub fn key(&self) -> String {
         self.full_name().to_lowercase()
     }
     pub fn html_url(&self) -> String {
@@ -99,7 +99,8 @@ impl RepoStatus {
     pub fn is_up(&self) -> bool {
         matches!(self, RepoStatus::Up | RepoStatus::Moved { .. })
     }
-    fn describe(&self) -> String {
+    /// One-line, human-readable explanation of this status.
+    pub fn describe(&self) -> String {
         match self {
             RepoStatus::Up => "reachable".into(),
             RepoStatus::NotFound => {
@@ -135,12 +136,24 @@ struct State {
     repos: BTreeMap<String, Entry>,
 }
 
+/// Last known status of one repo, as saved in the state file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Entry {
-    status: RepoStatus,
+pub struct Entry {
+    pub status: RepoStatus,
     /// Unix seconds when this status was first seen.
-    since: u64,
-    last_checked: u64,
+    pub since: u64,
+    /// Unix seconds of the last check (including checks that couldn't tell).
+    pub last_checked: u64,
+    /// Set when the last check couldn't tell (rate limit, network error);
+    /// `status` then still holds the last status that was known for sure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Every repo's last known status from the state file, keyed by lowercase
+/// `owner/name`. Empty if the file doesn't exist yet.
+pub fn known_statuses(state_file: &Path) -> Result<BTreeMap<String, Entry>> {
+    Ok(load_state(state_file)?.repos)
 }
 
 pub struct GitHubChecker {
@@ -282,8 +295,12 @@ pub async fn run_check(
         let prev = state.repos.get(&key).cloned();
 
         if let RepoStatus::Unknown { reason } = &status {
-            // Keep the last known status untouched.
+            // Keep the last known status untouched; just note the failed check.
             eprintln!("monitor: {}: couldn't check: {reason}", repo.full_name());
+            if let Some(e) = state.repos.get_mut(&key) {
+                e.last_checked = now;
+                e.last_error = Some(reason.clone());
+            }
             out.push(RepoCheck {
                 repo: repo.clone(),
                 status,
@@ -314,6 +331,7 @@ pub async fn run_check(
                     status: status.clone(),
                     since,
                     last_checked: now,
+                    last_error: None,
                 },
             );
         }
