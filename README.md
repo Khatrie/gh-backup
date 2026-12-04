@@ -27,6 +27,30 @@ It can also watch your repos and post a Discord alert when one goes down
   *Pull requests* and *Metadata* is enough for backups. Restoring to GitHub needs
 write access to *Contents* (and *Pull requests* for `--recreate-prs`) on the new repo.
 
+## Download
+
+Ready-made builds are on the repo's **Releases** page. Pick the file for your system:
+
+- Windows: `gh-backup-<version>-windows-x64.zip`
+- Linux: `gh-backup-<version>-linux-x64.tar.gz`
+- macOS (Apple Silicon): `gh-backup-<version>-macos-arm64.tar.gz`
+
+Each one holds the desktop app (`gh-backup-gui`), the command-line tool
+(`gh-backup`), this README and an example config. Unzip it anywhere and run.
+On macOS the builds are not signed, so the first time, right-click the app and choose Open.
+`SHA256SUMS.txt` on the release lets you check a download is intact.
+
+### Making a release
+
+1. Set `version` in `Cargo.toml` (for example `0.2.0`) and commit it to `main`.
+2. Tag that commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
+GitHub Actions then builds all three versions, runs the tests, and publishes a release
+named after the tag with the files attached (about 10 to 15 minutes). The tag must
+match the version in `Cargo.toml`, or the build stops with an error.
+To try a build without publishing, open the **Actions** tab, pick **Release** and
+click **Run workflow**; the files appear under that run's *Artifacts*.
+
 ## Build
 
 ```
