@@ -4,8 +4,8 @@
 //! Uses the same config file (gh-backup.toml), backup folder and status file
 //! as the command-line tool, so the two can be used side by side.
 
-// No console window behind the app on Windows (release builds).
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// No console window behind the app on Windows, in debug builds too.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod model;
 mod settings;

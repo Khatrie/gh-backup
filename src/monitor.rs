@@ -517,7 +517,7 @@ pub async fn run_check_all(
 
         if let RepoStatus::Unknown { reason } = &status {
             // Keep the last known status untouched; just note the failed check.
-            eprintln!("monitor: {}: couldn't check: {reason}", repo.full_name());
+            crate::warn_line!("monitor: {}: couldn't check: {reason}", repo.full_name());
             if let Some(e) = state.repos.get_mut(&key) {
                 e.last_checked = now;
                 e.last_error = Some(reason.clone());
@@ -536,7 +536,7 @@ pub async fn run_check_all(
         if let (Some(a), Some(d)) = (&alert, discord)
             && let Err(e) = d.send(a).await
         {
-            eprintln!("monitor: {}: Discord alert failed: {e:#}", repo.full_name());
+            crate::warn_line!("monitor: {}: Discord alert failed: {e:#}", repo.full_name());
             alert_error = Some(format!("{e:#}"));
         }
 

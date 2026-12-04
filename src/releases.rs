@@ -86,7 +86,7 @@ pub async fn save_releases(remote: &Remote, dir: &Path) -> Result<Saved> {
         .await?;
         let assets = rel["assets"].as_array().cloned().unwrap_or_default();
         if !assets.is_empty() {
-            println!(
+            crate::say!(
                 "[{repo}]   release {}: downloading {} files",
                 rel["tag_name"].as_str().unwrap_or("?"),
                 assets.len()
@@ -153,7 +153,7 @@ pub async fn restore_releases(target: &Remote, backup_dir: &Path) -> Result<()> 
         anyhow::bail!("no API for {}", target.repo);
     };
     if !matches!(target.kind, ForgeKind::GitHub | ForgeKind::Gitea) {
-        println!(
+        crate::say!(
             "note: releases can only be recreated on GitHub, Gitea and Forgejo; their files are in {}",
             backup_dir.join("releases").display()
         );
@@ -176,7 +176,7 @@ pub async fn restore_releases(target: &Remote, backup_dir: &Path) -> Result<()> 
         .iter()
         .filter_map(|r| r["tag_name"].as_str().map(String::from))
         .collect();
-    println!("Recreating {} releases on {repo_label}", index.len());
+    crate::say!("Recreating {} releases on {repo_label}", index.len());
     // GitHub lists newest first; create oldest first so ordering looks right.
     for entry in index.iter().rev() {
         let folder = entry["folder"].as_str().unwrap_or_default();
@@ -185,7 +185,7 @@ pub async fn restore_releases(target: &Remote, backup_dir: &Path) -> Result<()> 
             serde_json::from_str(&std::fs::read_to_string(rdir.join("release.json"))?)?;
         let tag = rel["tag_name"].as_str().unwrap_or_default().to_string();
         if existing.contains(&tag) {
-            println!("  {tag}: already exists, skipped");
+            crate::say!("  {tag}: already exists, skipped");
             continue;
         }
         let mut body = json!({
@@ -207,7 +207,7 @@ pub async fn restore_releases(target: &Remote, backup_dir: &Path) -> Result<()> 
         let created = match gh.post_json(&format!("{base}/releases"), &body).await {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("  {tag}: could not recreate: {e}");
+                crate::warn_line!("  {tag}: could not recreate: {e}");
                 continue;
             }
         };
@@ -242,10 +242,10 @@ pub async fn restore_releases(target: &Remote, backup_dir: &Path) -> Result<()> 
             };
             match res {
                 Ok(_) => {}
-                Err(e) => eprintln!("  {tag}: could not upload {name}: {e}"),
+                Err(e) => crate::warn_line!("  {tag}: could not upload {name}: {e}"),
             }
         }
-        println!("  {tag} -> {}", created["html_url"].as_str().unwrap_or("?"));
+        crate::say!("  {tag} -> {}", created["html_url"].as_str().unwrap_or("?"));
     }
     // Mark the release that was "Latest" on the original repo (GitHub only;
     // Gitea shows the newest one as latest by itself).

@@ -61,7 +61,7 @@ pub async fn restore(
     let work = tempdir(backup_dir)?;
     let work_s = work.to_string_lossy().to_string();
     let bundle_s = bundle.to_string_lossy().to_string();
-    println!("Unpacking {}", bundle.display());
+    crate::say!("Unpacking {}", bundle.display());
     let res = async {
         git::run(
             &["clone", "--mirror", "--quiet", &bundle_s, &work_s],
@@ -69,7 +69,7 @@ pub async fn restore(
             None,
         )
         .await?;
-        println!("Pushing branches and tags to {push_url}");
+        crate::say!("Pushing branches and tags to {push_url}");
         git::run(
             &[
                 "push",
@@ -93,7 +93,7 @@ pub async fn restore(
                 ),
             ] {
                 if refs.lines().any(|r| r.starts_with(prefix)) {
-                    println!("Pushing pull request code as pr/<number> branches");
+                    crate::say!("Pushing pull request code as pr/<number> branches");
                     git::run(&["push", "--quiet", &push_url, spec], Some(&work), auth).await?;
                 }
             }
@@ -106,12 +106,12 @@ pub async fn restore(
 
     let Some(remote) = remote else {
         if opts.releases {
-            println!(
+            crate::say!(
                 "note: releases are only recreated on GitHub, Gitea and Forgejo; their files are in {}",
                 backup_dir.join("releases").display()
             );
         }
-        println!("Restore finished.");
+        crate::say!("Restore finished.");
         return Ok(());
     };
     let has_token = remote.has_token();
@@ -120,14 +120,14 @@ pub async fn restore(
     }
     if opts.releases {
         if remote.kind == ForgeKind::GitLab || remote.kind == ForgeKind::Plain {
-            println!(
+            crate::say!(
                 "note: releases are only recreated on GitHub, Gitea and Forgejo; their files are in {}",
                 backup_dir.join("releases").display()
             );
         } else if has_token {
             crate::releases::restore_releases(&remote, backup_dir).await?;
         } else {
-            eprintln!(
+            crate::warn_line!(
                 "note: releases not recreated; put a token for {} in the config to do that",
                 remote.repo.host
             );
@@ -136,7 +136,7 @@ pub async fn restore(
     if opts.recreate_prs {
         recreate_open_prs(&remote, backup_dir, &manifest).await?;
     }
-    println!("Restore finished.");
+    crate::say!("Restore finished.");
     Ok(())
 }
 
@@ -164,7 +164,7 @@ async fn restore_settings(target: &Remote, manifest: &Value) {
         api.patch_json(&path, &body).await
     };
     if let Err(e) = res {
-        eprintln!("note: could not copy repository settings: {e}");
+        crate::warn_line!("note: could not copy repository settings: {e}");
     }
     if let Some(topics) = manifest["topics"].as_array().filter(|t| !t.is_empty()) {
         let res = match target.kind {
@@ -179,7 +179,7 @@ async fn restore_settings(target: &Remote, manifest: &Value) {
             }
         };
         if let Err(e) = res {
-            eprintln!("note: could not copy topics: {e}");
+            crate::warn_line!("note: could not copy topics: {e}");
         }
     }
 }
@@ -198,7 +198,7 @@ async fn recreate_open_prs(remote: &Remote, backup_dir: &Path, manifest: &Value)
         .unwrap_or("main")
         .to_string();
     let open: Vec<&Value> = index.iter().filter(|p| p["state"] == "open").collect();
-    println!("Recreating {} open pull requests on {target}", open.len());
+    crate::say!("Recreating {} open pull requests on {target}", open.len());
     for p in open {
         let n = p["number"].as_u64().unwrap_or(0);
         let conv_path = backup_dir.join(format!("pulls/{n}/conversation.md"));
@@ -233,8 +233,8 @@ async fn recreate_open_prs(remote: &Remote, backup_dir: &Path, manifest: &Value)
             Err(e) => Err(e),
         };
         match created {
-            Ok(v) => println!("  #{n} -> {}", v["html_url"].as_str().unwrap_or("?")),
-            Err(e) => eprintln!("  #{n} could not be recreated: {e}"),
+            Ok(v) => crate::say!("  #{n} -> {}", v["html_url"].as_str().unwrap_or("?")),
+            Err(e) => crate::warn_line!("  #{n} could not be recreated: {e}"),
         }
     }
     Ok(())

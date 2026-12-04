@@ -129,6 +129,20 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
         msg_tx: msg_tx.clone(),
         ctx: ctx.clone(),
     };
+    // Progress from backups and checks ("cloning full git history", retries,
+    // rate-limit waits) goes to the Activity panel too.
+    {
+        let tx = msg_tx.clone();
+        let ctx = ctx.clone();
+        gh_backup::log::set_sink(move |level, line| {
+            let level = match level {
+                gh_backup::log::Level::Info => Level::Info,
+                gh_backup::log::Level::Warn => Level::Warn,
+            };
+            let _ = tx.send(Msg::Log(level, line.to_string()));
+            ctx.request_repaint();
+        });
+    }
     std::thread::Builder::new()
         .name("gh-backup-worker".into())
         .spawn(move || {

@@ -8,6 +8,7 @@ pub mod discord;
 pub mod forge;
 pub mod git;
 pub mod github;
+pub mod log;
 pub mod monitor;
 pub mod releases;
 pub mod repo_ref;

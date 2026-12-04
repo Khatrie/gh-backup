@@ -43,6 +43,13 @@ pub async fn run(args: &[&str], cwd: Option<&Path>, auth: Option<&GitAuth>) -> R
             a.base_url
         ));
     }
+    // Without this, every git run opens a console window when started from
+    // the desktop app on Windows.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null());

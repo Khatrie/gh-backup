@@ -83,7 +83,7 @@ async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
     // Repository details. This also confirms the repo is reachable.
     let meta = match &remote.api {
         Some(api) => {
-            println!("[{repo}] reading repository details");
+            crate::say!("[{repo}] reading repository details");
             api.get_json(&remote.repo_path())
                 .await
                 .context("could not read repository details")?
@@ -94,7 +94,7 @@ async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
     write_json(&dir.join("repo.json"), &meta).await?;
 
     // Git history: mirror clone, then pack into a single bundle file.
-    println!("[{repo}] cloning full git history");
+    crate::say!("[{repo}] cloning full git history");
     let mirror = dir.join("mirror.git");
     let mirror_s = mirror.to_string_lossy().to_string();
     git::run(
@@ -130,7 +130,7 @@ async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
     if branches + tags + pr_heads + mr_heads == 0 {
         warnings.push("repository has no commits; no bundle written".into());
     } else {
-        println!(
+        crate::say!(
             "[{repo}] writing git bundle ({branches} branches, {tags} tags, {} PR heads)",
             pr_heads + mr_heads
         );
@@ -171,7 +171,7 @@ async fn build_backup(remote: &Remote, dir: &Path) -> Result<Summary> {
     let (pull_count, rel) = match &remote.api {
         Some(api) => {
             let n = save_pulls(remote, api, &pulls_dir, &mut warnings).await?;
-            println!("[{repo}] saving releases");
+            crate::say!("[{repo}] saving releases");
             let rel = crate::releases::save_releases(remote, dir).await?;
             (n, rel)
         }
@@ -286,7 +286,7 @@ async fn save_pulls(
 ) -> Result<usize> {
     let repo = &remote.repo;
     let word = remote.kind.pr_word();
-    println!("[{repo}] listing {word}");
+    crate::say!("[{repo}] listing {word}");
     let base = remote.repo_path();
     let list_path = match remote.kind {
         ForgeKind::GitLab => {
@@ -299,7 +299,7 @@ async fn save_pulls(
         .get_all(&list_path)
         .await
         .with_context(|| format!("could not list {word}"))?;
-    println!("[{repo}] saving {} {word}", list.len());
+    crate::say!("[{repo}] saving {} {word}", list.len());
 
     let number_key = if remote.kind == ForgeKind::GitLab {
         "iid"
@@ -330,7 +330,7 @@ async fn save_pulls(
         warnings.extend(res??);
         done += 1;
         if done % 25 == 0 {
-            println!("[{repo}]   {done}/{} {word} saved", list.len());
+            crate::say!("[{repo}]   {done}/{} {word} saved", list.len());
         }
     }
     let index: Vec<Value> = list.iter().map(|pr| index_entry(remote.kind, pr)).collect();

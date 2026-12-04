@@ -162,7 +162,7 @@ impl GitHub {
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) if attempt < 4 => {
-                    eprintln!("  network error ({e}), retrying");
+                    crate::warn_line!("  network error ({e}), retrying");
                     tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
                     continue;
                 }
@@ -204,7 +204,7 @@ impl GitHub {
                 } else {
                     ""
                 };
-                eprintln!("  API rate limit hit, waiting {wait}s{hint}");
+                crate::warn_line!("  API rate limit hit, waiting {wait}s{hint}");
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 continue;
             }
