@@ -5,7 +5,7 @@
 use crate::backup::{self, Summary};
 use crate::config::Config;
 use crate::discord::DiscordNotifier;
-use crate::github::GitHub;
+use crate::forge::Remote;
 use crate::monitor::{self, RepoCheck, RepoStatus};
 use crate::repo_ref::RepoRef;
 use anyhow::{Result, bail};
@@ -18,7 +18,7 @@ pub enum Event {
         url: String,
         error: String,
     },
-    /// GitHub was asked whether the repo is still there.
+    /// The host was asked whether the repo is still there.
     Checked {
         repo: RepoRef,
         check: RepoCheck,
@@ -55,7 +55,7 @@ pub struct PassResult {
 
 /// The `monitor::RepoRef` for a repo, with its backup path filled in if one exists.
 pub fn watched(repo: &RepoRef, backup_dir: &Path) -> monitor::RepoRef {
-    let mut m = monitor::RepoRef::new(&repo.owner, &repo.name);
+    let mut m = monitor::RepoRef::from_repo(repo.clone());
     let p = backup_dir.join(repo.dir_name());
     if p.join("manifest.json").exists() {
         m.backup_path = Some(p);
@@ -65,21 +65,15 @@ pub fn watched(repo: &RepoRef, backup_dir: &Path) -> monitor::RepoRef {
 
 /// Checks the given repos (alerting on Discord about status changes, if set
 /// up) and updates `<backup_dir>/monitor-state.json`. Doesn't back anything up.
-pub async fn check(
-    cfg: &Config,
-    gh: &GitHub,
-    backup_dir: &Path,
-    repos: &[RepoRef],
-) -> Result<Vec<RepoCheck>> {
+pub async fn check(cfg: &Config, backup_dir: &Path, repos: &[RepoRef]) -> Result<Vec<RepoCheck>> {
     let watched: Vec<_> = repos.iter().map(|r| watched(r, backup_dir)).collect();
     let notifier = match cfg.discord.resolve() {
         Some(dc) => Some(DiscordNotifier::new(&dc)?),
         None => None,
     };
     std::fs::create_dir_all(backup_dir)?;
-    monitor::run_check(
-        &cfg.monitor,
-        gh.token(),
+    monitor::run_check_all(
+        cfg,
         notifier.as_ref(),
         &watched,
         &backup_dir.join("monitor-state.json"),
@@ -91,7 +85,6 @@ pub async fn check(
 /// frozen. Down repos are skipped so their last good backup is kept.
 pub async fn run_pass(
     cfg: &Config,
-    gh: &GitHub,
     backup_dir: &Path,
     on_event: &mut (dyn FnMut(Event) + Send),
 ) -> Result<PassResult> {
@@ -117,7 +110,7 @@ pub async fn run_pass(
     }
 
     let refs: Vec<RepoRef> = repos.iter().map(|(r, _)| r.clone()).collect();
-    let checks = check(cfg, gh, backup_dir, &refs).await?;
+    let checks = check(cfg, backup_dir, &refs).await?;
 
     for ((repo, frozen), check) in repos.iter().zip(checks) {
         let status = check.status.clone();
@@ -143,7 +136,7 @@ pub async fn run_pass(
             on_event(Event::Frozen { repo: repo.clone() });
             continue;
         }
-        if backup_one(gh, repo, backup_dir, on_event).await {
+        if backup_one(cfg, repo, backup_dir, on_event).await {
             result.backed_up += 1;
         } else {
             result.failed += 1;
@@ -154,13 +147,17 @@ pub async fn run_pass(
 
 /// Back up one repo now, reporting start and outcome. Returns true on success.
 pub async fn backup_one(
-    gh: &GitHub,
+    cfg: &Config,
     repo: &RepoRef,
     backup_dir: &Path,
     on_event: &mut (dyn FnMut(Event) + Send),
 ) -> bool {
     on_event(Event::BackupStarted { repo: repo.clone() });
-    match backup::backup_repo(gh, repo, backup_dir).await {
+    let res = match Remote::connect(cfg, repo).await {
+        Ok(remote) => backup::backup_repo(&remote, backup_dir).await,
+        Err(e) => Err(e.context(format!("could not reach {}", repo.host))),
+    };
+    match res {
         Ok(summary) => {
             on_event(Event::BackupDone {
                 repo: repo.clone(),

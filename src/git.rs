@@ -5,14 +5,42 @@ use base64::Engine;
 use std::path::Path;
 use tokio::process::Command;
 
-/// Runs git with the given args. If `github_token` is set, it is sent as an HTTP
-/// auth header; only pass it when the remote is github.com.
-pub async fn run(args: &[&str], cwd: Option<&Path>, github_token: Option<&str>) -> Result<String> {
+/// HTTP credentials for one git host.
+#[derive(Clone, Debug)]
+pub struct GitAuth {
+    /// e.g. `https://github.com`; the header is only sent to URLs under it.
+    pub base_url: String,
+    pub user: String,
+    pub token: String,
+}
+
+impl GitAuth {
+    /// GitHub takes `x-access-token`; Gitea/Forgejo and GitLab accept any user
+    /// name with a token as the password (`oauth2` is the usual one).
+    pub fn for_host(base_url: &str, is_github: bool, token: &str) -> Self {
+        GitAuth {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            user: if is_github {
+                "x-access-token"
+            } else {
+                "oauth2"
+            }
+            .into(),
+            token: token.to_string(),
+        }
+    }
+}
+
+/// Runs git with the given args. If `auth` is set, it is sent as an HTTP auth
+/// header to that host only.
+pub async fn run(args: &[&str], cwd: Option<&Path>, auth: Option<&GitAuth>) -> Result<String> {
     let mut cmd = Command::new("git");
-    if let Some(t) = github_token {
-        let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{t}"));
+    if let Some(a) = auth {
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", a.user, a.token));
         cmd.arg("-c").arg(format!(
-            "http.https://github.com/.extraHeader=Authorization: Basic {basic}"
+            "http.{}/.extraHeader=Authorization: Basic {basic}",
+            a.base_url
         ));
     }
     cmd.args(args)

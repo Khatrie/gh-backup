@@ -11,8 +11,20 @@
 # Better: set the GITHUB_TOKEN environment variable instead of writing it here.
 # token = "github_pat_..."
 
+# Other git hosts (GitLab, Gitea, Forgejo, Codeberg, or any git server).
+# Public repos need no setup: the host type is detected by asking the server.
+# Add a table for a host to give it a token (private repos, higher limits) or
+# to set its type: "gitea" (also Forgejo), "gitlab", "github" (Enterprise),
+# or "git" (plain git: history only, no pull requests or releases).
+# [hosts."git.example.com"]
+# token = "..."
+# type  = "forgejo"
+
 [[repos]]
 url = "https://github.com/owner/repo"
+
+[[repos]]
+url = "https://codeberg.org/owner/repo"   # any host works: Gitea/Forgejo, GitLab, plain git
 
 [[repos]]
 url = "https://github.com/owner/another-repo"

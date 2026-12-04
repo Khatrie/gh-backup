@@ -1,5 +1,4 @@
 use gh_backup::config::{Config, RepoEntry};
-use gh_backup::github::GitHub;
 use gh_backup::monitor::{self, RepoStatus};
 use gh_backup::runner::{self, Event};
 use serde_json::json;
@@ -36,12 +35,11 @@ async fn frozen_and_down_repos_are_not_backed_up() {
         },
     ];
     let dir = tempfile::tempdir().unwrap();
-    let client = GitHub::with_api_base(None, &gh.uri()).unwrap();
 
     let mut frozen = Vec::new();
     let mut skipped = Vec::new();
     let mut started = 0;
-    let r = runner::run_pass(&cfg, &client, dir.path(), &mut |e| match e {
+    let r = runner::run_pass(&cfg, dir.path(), &mut |e| match e {
         Event::Frozen { repo } => frozen.push(repo.to_string()),
         Event::Skipped { repo, .. } => skipped.push(repo.to_string()),
         Event::BackupStarted { .. } => started += 1,

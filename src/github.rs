@@ -1,4 +1,6 @@
-//! Minimal GitHub REST client: JSON GETs with pagination and rate-limit waits.
+//! Minimal REST client for GitHub, Gitea/Forgejo and GitLab APIs: JSON GETs
+//! with pagination and rate-limit waits. (Named `GitHub` for history; the
+//! alias `Api` reads better for other hosts.)
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response, StatusCode, header};
@@ -7,18 +9,37 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const API: &str = "https://api.github.com";
 
+/// How the token is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthStyle {
+    /// `Authorization: Bearer <t>` (GitHub)
+    Bearer,
+    /// `Authorization: token <t>` (Gitea/Forgejo)
+    Token,
+    /// `PRIVATE-TOKEN: <t>` (GitLab)
+    PrivateToken,
+}
+
 #[derive(Clone)]
 pub struct GitHub {
     http: Client,
     token: Option<String>,
     api_base: String,
+    auth: AuthStyle,
+    /// URL prefixes the token may be sent to (the API and the host's own site).
+    /// Anything else (e.g. a release file hosted elsewhere) is fetched without it.
+    token_scope: Vec<String>,
 }
+
+pub type Api = GitHub;
 
 /// Request body.
 pub enum Body<'a> {
     None,
     Json(&'a Value),
     Bytes(Vec<u8>, &'a str),
+    /// One file as a multipart form field: (field name, file name, bytes).
+    Multipart(&'a str, &'a str, Vec<u8>),
 }
 
 /// Error for a request that returned a non-success status we chose not to retry.
@@ -34,7 +55,7 @@ impl std::fmt::Display for HttpError {
         let snippet: String = self.body.chars().take(300).collect();
         write!(
             f,
-            "GitHub returned {} for {}: {}",
+            "server returned {} for {}: {}",
             self.status, self.url, snippet
         )
     }
@@ -48,21 +69,45 @@ impl GitHub {
 
     /// Same as `new` but against another API root (used by tests).
     pub fn with_api_base(token: Option<String>, api_base: &str) -> Result<Self> {
+        Self::for_host(token, api_base, AuthStyle::Bearer, &[])
+    }
+
+    /// A client for any supported API. `site` lists extra URL prefixes (the
+    /// host's web address) the token may be sent to besides `api_base`.
+    pub fn for_host(
+        token: Option<String>,
+        api_base: &str,
+        auth: AuthStyle,
+        site: &[String],
+    ) -> Result<Self> {
         let http = Client::builder()
             .user_agent(concat!("gh-backup/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
             // Per-read timeout rather than a total one, so big release files can download.
             .read_timeout(Duration::from_secs(120))
             .build()?;
+        let api_base = api_base.trim_end_matches('/').to_string();
+        let mut token_scope = vec![format!("{api_base}/")];
+        token_scope.extend(site.iter().map(|s| format!("{}/", s.trim_end_matches('/'))));
         Ok(Self {
             http,
-            token,
-            api_base: api_base.trim_end_matches('/').to_string(),
+            token: token.filter(|t| !t.trim().is_empty()),
+            api_base,
+            auth,
+            token_scope,
         })
     }
 
     pub fn has_token(&self) -> bool {
         self.token.is_some()
+    }
+
+    pub fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    fn may_send_token(&self, url: &str) -> bool {
+        self.token_scope.iter().any(|p| url.starts_with(p.as_str()))
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -92,13 +137,25 @@ impl GitHub {
             let mut req = self
                 .http
                 .request(method.clone(), url)
-                .header(header::ACCEPT, accept)
-                .header("X-GitHub-Api-Version", "2022-11-28");
-            if let Some(t) = &self.token {
-                req = req.bearer_auth(t);
+                .header(header::ACCEPT, accept);
+            if self.auth == AuthStyle::Bearer {
+                req = req.header("X-GitHub-Api-Version", "2022-11-28");
+            }
+            if let Some(t) = self.token.as_ref().filter(|_| self.may_send_token(url)) {
+                req = match self.auth {
+                    AuthStyle::Bearer => req.bearer_auth(t),
+                    AuthStyle::Token => req.header(header::AUTHORIZATION, format!("token {t}")),
+                    AuthStyle::PrivateToken => req.header("PRIVATE-TOKEN", t),
+                };
             }
             match body {
                 Body::None => {}
+                Body::Multipart(field, file_name, bytes) => {
+                    let part = reqwest::multipart::Part::bytes(bytes.clone())
+                        .file_name(file_name.to_string());
+                    req = req
+                        .multipart(reqwest::multipart::Form::new().part(field.to_string(), part));
+                }
                 Body::Json(v) => req = req.json(v),
                 Body::Bytes(b, ct) => req = req.header(header::CONTENT_TYPE, *ct).body(b.clone()),
             }
@@ -143,11 +200,11 @@ impl GitHub {
                     .unwrap_or(60)
                     .min(3700);
                 let hint = if self.token.is_none() {
-                    " (set GITHUB_TOKEN to get a much higher limit)"
+                    " (set a token for this host to get a much higher limit)"
                 } else {
                     ""
                 };
-                eprintln!("  GitHub rate limit hit, waiting {wait}s{hint}");
+                eprintln!("  API rate limit hit, waiting {wait}s{hint}");
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 continue;
             }
@@ -237,6 +294,26 @@ impl GitHub {
         Ok(n)
     }
 
+    /// Uploads one file as a multipart form (Gitea/Forgejo release assets).
+    pub async fn upload_form(
+        &self,
+        url: &str,
+        field: &str,
+        file_name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Value> {
+        let url = self.full_url(url);
+        let resp = self
+            .send(
+                reqwest::Method::POST,
+                &url,
+                "application/json",
+                &Body::Multipart(field, file_name, bytes),
+            )
+            .await?;
+        Ok(resp.json().await?)
+    }
+
     /// Uploads raw bytes with POST and returns the JSON reply (release assets).
     pub async fn upload(&self, url: &str, bytes: Vec<u8>, content_type: &str) -> Result<Value> {
         let url = self.full_url(url);
@@ -254,7 +331,8 @@ impl GitHub {
     /// Follows `Link: rel="next"` headers and concatenates all array pages.
     pub async fn get_all(&self, path: &str) -> Result<Vec<Value>> {
         let sep = if path.contains('?') { '&' } else { '?' };
-        let mut url = Some(self.full_url(&format!("{path}{sep}per_page=100")));
+        // per_page: GitHub, GitLab. limit: Gitea/Forgejo (capped by the server, often 50).
+        let mut url = Some(self.full_url(&format!("{path}{sep}per_page=100&limit=50")));
         let mut out = Vec::new();
         while let Some(u) = url.take() {
             let resp = self

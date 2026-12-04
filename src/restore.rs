@@ -1,8 +1,9 @@
 //! Pushes a backup to a new remote and optionally recreates open pull requests.
 
 use crate::backup::{BUNDLE, read_manifest};
+use crate::config::Config;
+use crate::forge::{ForgeKind, Remote};
 use crate::git;
-use crate::github::GitHub;
 use crate::repo_ref::RepoRef;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ pub struct RestoreOptions {
 }
 
 pub async fn restore(
-    gh: &GitHub,
+    cfg: &Config,
     backup_dir: &Path,
     to: &str,
     opts: &RestoreOptions,
@@ -28,25 +29,33 @@ pub async fn restore(
             backup_dir.display()
         );
     }
-    // A github.com link or a bare "owner/repo" means GitHub; anything else
-    // (another host, a local path) is pushed to as given.
-    let bare_owner_repo = to.matches('/').count() == 1
-        && !to.starts_with(['/', '.', '~'])
-        && !to.contains(':')
-        && !to.contains('\\');
-    let target = if to.contains("github.com") || bare_owner_repo {
-        Some(RepoRef::parse(to)?)
-    } else {
+    // A link (https://host/owner/repo, git@host:owner/repo) or a bare
+    // "owner/repo" (GitHub) is a hosted repo; anything else (a local path) is
+    // pushed to as given.
+    let looks_local = to.starts_with(['/', '.', '~'])
+        || to.contains('\\')
+        || (to.len() > 1 && to.as_bytes()[1] == b':' && !to.contains('@'))
+        || to.starts_with("file://");
+    let target = if looks_local {
         None
+    } else {
+        Some(RepoRef::parse(to)?)
+    };
+    let remote = match &target {
+        Some(t) => Some(Remote::connect(cfg, t).await?),
+        None => None,
     };
     let push_url = match &target {
         Some(t) => t.clone_url(),
         None => to.to_string(),
     };
-    // Only send the GitHub token to GitHub.
-    let token = if target.is_some() { gh.token() } else { None };
-    if opts.recreate_prs && target.is_none() {
-        bail!("--recreate-prs only works when the destination is on github.com");
+    // The token for that host goes only to that host.
+    let auth = remote.as_ref().and_then(|r| r.git_auth.as_ref());
+    let can_prs = remote
+        .as_ref()
+        .is_some_and(|r| matches!(r.kind, ForgeKind::GitHub | ForgeKind::Gitea));
+    if opts.recreate_prs && !can_prs {
+        bail!("--recreate-prs only works when the destination is on GitHub, Gitea or Forgejo");
     }
 
     let work = tempdir(backup_dir)?;
@@ -70,22 +79,24 @@ pub async fn restore(
                 "refs/tags/*:refs/tags/*",
             ],
             Some(&work),
-            token,
+            auth,
         )
         .await?;
         if opts.pr_branches || opts.recreate_prs {
-            println!("Pushing pull request code as pr/<number> branches");
-            git::run(
-                &[
-                    "push",
-                    "--quiet",
-                    &push_url,
-                    "refs/pull/*/head:refs/heads/pr/*",
-                ],
-                Some(&work),
-                token,
-            )
-            .await?;
+            let refs =
+                git::run(&["for-each-ref", "--format=%(refname)"], Some(&work), None).await?;
+            for (prefix, spec) in [
+                ("refs/pull/", "refs/pull/*/head:refs/heads/pr/*"),
+                (
+                    "refs/merge-requests/",
+                    "refs/merge-requests/*/head:refs/heads/pr/*",
+                ),
+            ] {
+                if refs.lines().any(|r| r.starts_with(prefix)) {
+                    println!("Pushing pull request code as pr/<number> branches");
+                    git::run(&["push", "--quiet", &push_url, spec], Some(&work), auth).await?;
+                }
+            }
         }
         anyhow::Ok(())
     }
@@ -93,59 +104,91 @@ pub async fn restore(
     let _ = std::fs::remove_dir_all(&work);
     res?;
 
-    if let (Some(t), true) = (&target, gh.has_token()) {
-        restore_settings(gh, t, &manifest).await;
+    let Some(remote) = remote else {
+        if opts.releases {
+            println!(
+                "note: releases are only recreated on GitHub, Gitea and Forgejo; their files are in {}",
+                backup_dir.join("releases").display()
+            );
+        }
+        println!("Restore finished.");
+        return Ok(());
+    };
+    let has_token = remote.has_token();
+    if has_token && remote.api.is_some() {
+        restore_settings(&remote, &manifest).await;
     }
     if opts.releases {
-        match (&target, gh.has_token()) {
-            (Some(t), true) => crate::releases::restore_releases(gh, backup_dir, t).await?,
-            (Some(_), false) => {
-                eprintln!("note: releases not recreated; set GITHUB_TOKEN to do that")
-            }
-            (None, _) => println!(
-                "note: releases can only be recreated on GitHub; their files are in {}",
+        if remote.kind == ForgeKind::GitLab || remote.kind == ForgeKind::Plain {
+            println!(
+                "note: releases are only recreated on GitHub, Gitea and Forgejo; their files are in {}",
                 backup_dir.join("releases").display()
-            ),
+            );
+        } else if has_token {
+            crate::releases::restore_releases(&remote, backup_dir).await?;
+        } else {
+            eprintln!(
+                "note: releases not recreated; put a token for {} in the config to do that",
+                remote.repo.host
+            );
         }
     }
     if opts.recreate_prs {
-        let target = target.unwrap();
-        recreate_open_prs(gh, backup_dir, &target, &manifest).await?;
+        recreate_open_prs(&remote, backup_dir, &manifest).await?;
     }
     println!("Restore finished.");
     Ok(())
 }
 
-/// Sets the default branch, description, homepage and topics on the new GitHub
+/// Sets the default branch, description, homepage and topics on the new
 /// repo. Best effort: a failure only prints a note.
-async fn restore_settings(gh: &GitHub, target: &RepoRef, manifest: &Value) {
-    let path = format!("/repos/{}/{}", target.owner, target.name);
+async fn restore_settings(target: &Remote, manifest: &Value) {
+    let Some(api) = &target.api else { return };
+    let path = target.repo_path();
+    let gitea = target.kind == ForgeKind::Gitea;
+    let gitlab = target.kind == ForgeKind::GitLab;
     let mut body = json!({});
     for key in ["default_branch", "description", "homepage"] {
         if let Some(v) = manifest[key].as_str() {
-            body[key] = json!(v);
+            let name = match key {
+                "homepage" if gitea => "website",
+                "homepage" if gitlab => continue,
+                k => k,
+            };
+            body[name] = json!(v);
         }
     }
-    if let Err(e) = gh.patch_json(&path, &body).await {
+    let res = if gitlab {
+        api.put_json(&path, &body).await
+    } else {
+        api.patch_json(&path, &body).await
+    };
+    if let Err(e) = res {
         eprintln!("note: could not copy repository settings: {e}");
     }
     if let Some(topics) = manifest["topics"].as_array().filter(|t| !t.is_empty()) {
-        let url = format!("{path}/topics");
-        if let Err(e) = gh.put_json(&url, &json!({ "names": topics })).await {
+        let res = match target.kind {
+            ForgeKind::Gitea => {
+                api.put_json(&format!("{path}/topics"), &json!({ "topics": topics }))
+                    .await
+            }
+            ForgeKind::GitLab => api.put_json(&path, &json!({ "topics": topics })).await,
+            _ => {
+                api.put_json(&format!("{path}/topics"), &json!({ "names": topics }))
+                    .await
+            }
+        };
+        if let Err(e) = res {
             eprintln!("note: could not copy topics: {e}");
         }
     }
 }
 
-async fn recreate_open_prs(
-    gh: &GitHub,
-    backup_dir: &Path,
-    target: &RepoRef,
-    manifest: &Value,
-) -> Result<()> {
-    if !gh.has_token() {
-        bail!("--recreate-prs needs GITHUB_TOKEN set to a token that can write to {target}");
-    }
+async fn recreate_open_prs(remote: &Remote, backup_dir: &Path, manifest: &Value) -> Result<()> {
+    let target = &remote.repo;
+    let Some(gh) = remote.api.as_ref().filter(|_| remote.has_token()) else {
+        bail!("--recreate-prs needs a token in the config that can write to {target}");
+    };
     let index: Vec<Value> = serde_json::from_str(
         &std::fs::read_to_string(backup_dir.join("pulls/index.json"))
             .context("pulls/index.json missing")?,
@@ -179,7 +222,7 @@ async fn recreate_open_prs(
             "body": body,
             "draft": p["draft"].as_bool().unwrap_or(false),
         });
-        let path = format!("/repos/{}/{}/pulls", target.owner, target.name);
+        let path = format!("{}/pulls", remote.repo_path());
         let created = match gh.post_json(&path, &req).await {
             Ok(v) => Ok(v),
             Err(_) if base != default_branch => {

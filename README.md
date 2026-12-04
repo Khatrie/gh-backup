@@ -1,7 +1,9 @@
 # gh-backup
 
-Backs up GitHub repositories so you can put them back up somewhere else if the
-original disappears. Each backup holds:
+Backs up git repositories so you can put them back up somewhere else if the
+original disappears. Works with **GitHub**, **GitLab**, **Gitea** and **Forgejo**
+(including Codeberg and self-hosted servers), and with **any other git server**
+(history only). Each backup holds:
 
 - **The full git history** in a single `repo.bundle` file: every branch, every
   tag, and the code of every pull request (even ones whose branch or fork was deleted).
@@ -11,12 +13,18 @@ original disappears. Each backup holds:
 - **Every release** with its notes and all attached files (installers, zips, etc.).
 - Repository details (description, default branch, topics).
 
+Pull requests (merge requests on GitLab) and releases need the host's API, so
+they're saved for GitHub, GitLab, Gitea and Forgejo. For other git servers, the
+full history is still saved. The host type is detected automatically; see
+[Other git hosts](#other-git-hosts).
+
 Only the newest backup of each repo is kept. A new backup replaces the old one
 only once it has finished successfully, so a failed run or a repo that went
 down never leaves you without your last good copy.
 
 It can also watch your repos and post a Discord alert when one goes down
-(deleted, taken down by DMCA, disabled, made private), and again when it comes back.
+(deleted, taken down by DMCA, disabled, made private, or the whole self-hosted
+server went offline), and again when it comes back.
 
 ## Needs
 
@@ -70,7 +78,8 @@ Run `gh-backup-gui`. It uses the same `gh-backup.toml`, backup folder and status
 file as the command-line tool, so you can use both. If there's no config file
 yet, adding the first repo creates one next to the program.
 
-- **Add a repo**: paste a GitHub link (or `owner/repo`) at the top and press Enter.
+- **Add a repo**: paste a link from any git host (or `owner/repo` for GitHub)
+  at the top and press Enter.
 - **Status** of every repo: Up, Down (not found / blocked / disabled), Moved, or
   Not checked, with when it was last checked and when its status last changed.
   All repos are checked when the app opens.
@@ -86,7 +95,8 @@ yet, adding the first repo creates one next to the program.
   `[monitor] interval_secs` while the app is open.
 - The Activity panel at the bottom shows what happened.
 
-- **Settings** (top right): paste your GitHub token and Discord bot token,
+- **Settings** (top right): paste your GitHub token, tokens for other git hosts
+  (under "Other git hosts", with a type picker and a Test button), and Discord bot token,
   channel ID and optional ping, with buttons that open the GitHub and Discord
   pages where you make them, add the bot to your server, and test that each
   one works. Also the backup folder, how often to check and back up, the
@@ -100,6 +110,7 @@ Back up one repo now:
 ```
 gh-backup backup https://github.com/owner/repo
 gh-backup backup owner/repo --out D:\GitHubBackups
+gh-backup backup https://git.example.com/owner/repo     # Gitea, Forgejo, GitLab or any git server
 ```
 
 Without `--out`, backups go to `backup_dir` from the config file, or else a
@@ -120,21 +131,23 @@ Other commands:
 ```
 gh-backup list                 # what's backed up and when
 gh-backup discord-test         # check the Discord bot can post
-gh-backup restore <backup folder> --to https://github.com/NEW_OWNER/NEW_REPO [--pr-branches] [--recreate-prs]
+gh-backup restore <backup folder> --to https://HOST/NEW_OWNER/NEW_REPO [--pr-branches] [--recreate-prs]
 ```
 
 ## Backup folder layout
 
 ```
 backups/
-  owner__repo/
-    repo.bundle            all branches, tags, and refs/pull/<n>/head
-    repo.json              repository details from GitHub
+  owner__repo/             a GitHub repo
+  host__owner__repo/       a repo on any other host, e.g. git.example.com__owner__repo
+    repo.bundle            all branches, tags, and refs/pull/<n>/head (refs/merge-requests/<n>/head on GitLab)
+    repo.json              repository details from the host's API
     manifest.json          when, what, and any notes from the run
     RESTORE.md             restore steps (also works without gh-backup)
     pulls/
       index.json           one line per pull request
       <n>/pull.json  comments.json  reviews.json  review_comments.json
+          (GitLab: merge_request.json  notes.json)
           commits.json  diff.patch (or files.json for very large PRs)  conversation.md
     releases/
       index.json           one line per release
@@ -145,16 +158,22 @@ backups/
 
 ## Restore
 
-1. Create a new, **empty** repository (no README) on GitHub or any git host.
-2. `gh-backup restore backups/owner__repo --to https://github.com/NEW_OWNER/NEW_REPO`
+1. Create a new, **empty** repository (no README) on GitHub, Gitea, Forgejo,
+   GitLab or any git host.
+2. `gh-backup restore backups/owner__repo --to https://HOST/NEW_OWNER/NEW_REPO`
 
-That pushes all branches and tags, and on GitHub also sets the default branch,
-description and topics and recreates every release with its files (oldest
-first, with the original "Latest" release marked latest). Options:
+A backup from one host can be restored to another (for example a GitHub backup
+onto a Forgejo server). The token for the new host comes from the config
+(`[github] token`, or `[hosts."HOST"] token`).
+
+That pushes all branches and tags. On GitHub, Gitea and Forgejo it also sets the
+default branch, description and topics and recreates every release with its files
+(oldest first; on GitHub the original "Latest" release is marked latest). On GitLab
+only the description and topics are copied; release files stay in the backup folder. Options:
 
 - `--pr-branches` pushes each pull request's code as a branch `pr/<number>`.
 - `--no-releases` skips recreating releases.
-- `--recreate-prs` also opens the originally-open pull requests again on the new
+- `--recreate-prs` (GitHub, Gitea, Forgejo) also opens the originally-open pull requests again on the new
   repo, with the original description and conversation in the body. Closed and
   merged PRs are not recreated; their full history stays in the backup folder.
 
@@ -168,6 +187,37 @@ git clone --mirror repo.bundle restored.git
 cd restored.git
 git push <new-url> "refs/heads/*:refs/heads/*" "refs/tags/*:refs/tags/*"
 ```
+
+## Other git hosts
+
+Paste any repo link: `https://gitlab.com/group/project`, `https://codeberg.org/owner/repo`,
+`https://git.example.com/owner/repo`, `git@git.example.com:owner/repo.git`. Deeper
+links (a pull request, a file) work too.
+
+gh-backup asks the server what it is: Gitea and Forgejo answer `/api/v1/version`,
+GitLab answers `/api/v4/...`. github.com, gitlab.com and codeberg.org are known
+without asking. Anything else is treated as a plain git server: the full history
+is backed up, but there are no pull requests or releases to save.
+
+Public repos need no setup. For private repos, a server that limits anonymous
+API use, or to set the type yourself (for example GitHub Enterprise), add the host
+to `gh-backup.toml` or in the desktop app's Settings:
+
+```
+[hosts."git.example.com"]
+token = "..."        # read access is enough to back up
+type  = "forgejo"    # optional: gitea, forgejo, gitlab, github, git
+```
+
+Tokens: Gitea/Forgejo under *Settings > Applications* (repository and issue read
+access); GitLab under *Preferences > Access tokens* (`read_api` and `read_repository`).
+A token is only ever sent to its own host.
+
+Down detection works on every host. For self-hosted servers, the whole server
+not answering (connection refused, timeouts, its name no longer resolving, or
+502/503/504 and Cloudflare 52x errors) also counts as down. To avoid false
+alarms when your own internet drops, gh-backup first checks it can reach the
+GitHub API; if it can't, the check counts as "couldn't tell" instead.
 
 ## Discord alerts
 

@@ -2,7 +2,6 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use gh_backup::config::{self, Config};
 use gh_backup::discord::DiscordNotifier;
-use gh_backup::github::GitHub;
 use gh_backup::repo_ref::RepoRef;
 use gh_backup::runner::{self, Event};
 use gh_backup::{backup, restore};
@@ -10,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-/// Back up GitHub repositories (full git history and pull requests), restore them
-/// elsewhere, and get a Discord alert if one goes down.
+/// Back up git repositories from GitHub, GitLab, Gitea/Forgejo or any git host
+/// (full history, pull requests and releases), restore them elsewhere, and get
+/// a Discord alert if one goes down.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -30,8 +30,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Back up one repository now, e.g. `gh-backup backup https://github.com/owner/repo`
+    /// or `gh-backup backup https://git.example.com/owner/repo`
     Backup {
-        /// GitHub link or owner/repo
+        /// Link to the repo on any git host, or owner/repo for GitHub
         url: String,
     },
     /// One pass over the repos in the config: check each is up (alerting on Discord
@@ -43,13 +44,13 @@ enum Command {
     Restore {
         /// The backup folder (contains repo.bundle and manifest.json)
         backup: PathBuf,
-        /// Where to push: a GitHub link, owner/repo, or any git remote URL
+        /// Where to push: a link to a new repo on any host, owner/repo (GitHub), or a local path
         #[arg(long)]
         to: String,
         /// Also push each pull request's code as a branch named pr/<number>
         #[arg(long)]
         pr_branches: bool,
-        /// Also reopen the open pull requests on the new GitHub repo (implies --pr-branches)
+        /// Also reopen the open pull requests on the new GitHub/Gitea/Forgejo repo (implies --pr-branches)
         #[arg(long)]
         recreate_prs: bool,
         /// Don't recreate releases (they are recreated by default on GitHub)
@@ -77,13 +78,14 @@ async fn real_main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let (cfg, cfg_path) = config::load(cli.config.as_deref())?;
     let backup_dir = cfg.backup_dir(cli.out.as_deref(), cfg_path.as_deref());
-    let gh = GitHub::new(cfg.github_token())?;
 
     match cli.command {
         Command::Backup { url } => {
             let repo = RepoRef::parse(&url)?;
-            warn_no_token(&gh);
-            let ok = backup_one(&gh, &repo, &backup_dir).await;
+            if repo.is_github() {
+                warn_no_token(&cfg);
+            }
+            let ok = backup_one(&cfg, &repo, &backup_dir).await;
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {
@@ -91,8 +93,8 @@ async fn real_main() -> Result<ExitCode> {
             })
         }
         Command::Run => {
-            warn_no_token(&gh);
-            let ok = run_pass(&cfg, &gh, &backup_dir).await?;
+            warn_no_token(&cfg);
+            let ok = run_pass(&cfg, &backup_dir).await?;
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {
@@ -100,11 +102,11 @@ async fn real_main() -> Result<ExitCode> {
             })
         }
         Command::Daemon => {
-            warn_no_token(&gh);
+            warn_no_token(&cfg);
             let every = cfg.monitor.interval_secs.max(60);
             println!("Running every {every}s. Press Ctrl+C to stop.");
             loop {
-                if let Err(e) = run_pass(&cfg, &gh, &backup_dir).await {
+                if let Err(e) = run_pass(&cfg, &backup_dir).await {
                     eprintln!("error: {e:#}");
                 }
                 println!("Next pass in {every}s");
@@ -126,7 +128,7 @@ async fn real_main() -> Result<ExitCode> {
                 recreate_prs,
                 releases: !no_releases,
             };
-            restore::restore(&gh, &backup, &to, &opts).await?;
+            restore::restore(&cfg, &backup, &to, &opts).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::List => {
@@ -148,17 +150,17 @@ async fn real_main() -> Result<ExitCode> {
 
 /// One monitoring + backup pass over the config's repos, printing progress.
 /// Returns false if any repo failed to back up.
-async fn run_pass(cfg: &Config, gh: &GitHub, backup_dir: &Path) -> Result<bool> {
+async fn run_pass(cfg: &Config, backup_dir: &Path) -> Result<bool> {
     if cfg.repos.is_empty() {
         bail!("no [[repos]] in the config file; see gh-backup.example.toml");
     }
-    let r = runner::run_pass(cfg, gh, backup_dir, &mut print_event).await?;
+    let r = runner::run_pass(cfg, backup_dir, &mut print_event).await?;
     println!("{} of {} repositories backed up", r.backed_up, r.total);
     Ok(r.failed == 0)
 }
 
-async fn backup_one(gh: &GitHub, repo: &RepoRef, dir: &Path) -> bool {
-    runner::backup_one(gh, repo, dir, &mut print_event).await
+async fn backup_one(cfg: &Config, repo: &RepoRef, dir: &Path) -> bool {
+    runner::backup_one(cfg, repo, dir, &mut print_event).await
 }
 
 fn print_event(e: Event) {
@@ -214,8 +216,14 @@ fn list_backups(backup_dir: &Path) {
     }
 }
 
-fn warn_no_token(gh: &GitHub) {
-    if !gh.has_token() {
+/// Warns once when GitHub repos will be backed up without a GitHub token.
+fn warn_no_token(cfg: &Config) {
+    let any_github = cfg.repos.is_empty()
+        || cfg
+            .repos
+            .iter()
+            .any(|r| RepoRef::parse(&r.url).is_ok_and(|r| r.is_github()));
+    if any_github && cfg.github_token().is_none() {
         eprintln!(
             "note: no GITHUB_TOKEN set. Public repos still work, but GitHub allows only 60 API calls an hour \
              without one (about 6 per pull request), and private repos need it."

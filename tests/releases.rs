@@ -1,4 +1,5 @@
-use gh_backup::github::GitHub;
+use gh_backup::config::Config;
+use gh_backup::forge::{ForgeKind, Remote};
 use gh_backup::releases::{restore_releases, save_releases};
 use gh_backup::repo_ref::RepoRef;
 use serde_json::{Value, json};
@@ -9,9 +10,21 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 async fn backs_up_and_restores_releases_with_files() {
     let gh_mock = MockServer::start().await;
     let base = gh_mock.uri();
-    let gh = GitHub::with_api_base(Some("tok".into()), &base).unwrap();
-    let src = RepoRef::parse("src-owner/src-repo").unwrap();
-    let dst = RepoRef::parse("new-owner/new-repo").unwrap();
+    let mut cfg = Config::default();
+    cfg.github.token = Some("tok".into());
+    cfg.monitor.github_api_base = Some(base.clone());
+    let src = Remote::with_kind(
+        &cfg,
+        &RepoRef::parse("src-owner/src-repo").unwrap(),
+        ForgeKind::GitHub,
+    )
+    .unwrap();
+    let dst = Remote::with_kind(
+        &cfg,
+        &RepoRef::parse("new-owner/new-repo").unwrap(),
+        ForgeKind::GitHub,
+    )
+    .unwrap();
 
     // Source repo: two releases, newest first as GitHub lists them.
     let releases = json!([
@@ -33,7 +46,7 @@ async fn backs_up_and_restores_releases_with_files() {
         .await;
 
     let dir = tempfile::tempdir().unwrap();
-    let saved = save_releases(&gh, &src, dir.path()).await.unwrap();
+    let saved = save_releases(&src, dir.path()).await.unwrap();
     assert_eq!((saved.releases, saved.assets, saved.bytes), (2, 1, 7));
     let asset = std::fs::read(dir.path().join("releases/v2.0/assets/app.zip")).unwrap();
     assert_eq!(asset, b"ZIPDATA");
@@ -74,7 +87,7 @@ async fn backs_up_and_restores_releases_with_files() {
         .mount(&gh_mock)
         .await;
 
-    restore_releases(&gh, dir.path(), &dst).await.unwrap();
+    restore_releases(&dst, dir.path()).await.unwrap();
 
     // Oldest release is created first.
     let posts: Vec<Value> = gh_mock

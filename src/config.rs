@@ -11,6 +11,9 @@ pub struct Config {
     pub backup_dir: Option<PathBuf>,
     #[serde(default)]
     pub github: GitHubConfig,
+    /// `[hosts."git.example.com"]`: tokens and types for git hosts other than github.com.
+    #[serde(default)]
+    pub hosts: std::collections::BTreeMap<String, HostConfig>,
     #[serde(default)]
     pub repos: Vec<RepoEntry>,
     #[serde(default)]
@@ -43,6 +46,17 @@ impl Default for GuiConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GitHubConfig {
     pub token: Option<String>,
+}
+
+/// One `[hosts."<host>"]` table.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct HostConfig {
+    /// Access token for this host's API and git (read access is enough).
+    pub token: Option<String>,
+    /// `github` (GitHub Enterprise), `gitlab`, `gitea`/`forgejo` or `git`
+    /// (plain git, no API). Detected automatically when left out.
+    #[serde(rename = "type")]
+    pub kind: Option<crate::forge::ForgeKind>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -120,6 +134,25 @@ impl Config {
             .filter(|t| !t.trim().is_empty())
             .or_else(|| self.github.token.clone().filter(|t| !t.trim().is_empty()))
     }
+
+    /// The `[hosts]` entry for a host, matched case-insensitively.
+    pub fn host(&self, host: &str) -> Option<&HostConfig> {
+        self.hosts
+            .iter()
+            .find(|(h, _)| h.trim().eq_ignore_ascii_case(host))
+            .map(|(_, c)| c)
+    }
+
+    /// Token for a repo's host: the GitHub token for github.com, else the
+    /// `[hosts."<host>"] token`.
+    pub fn token_for(&self, host: &str) -> Option<String> {
+        if host == crate::repo_ref::GITHUB {
+            return self.github_token();
+        }
+        self.host(host)
+            .and_then(|h| h.token.clone())
+            .filter(|t| !t.trim().is_empty())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -177,10 +210,7 @@ pub fn add_repo(path: &Path, url: &str) -> Result<RepoRef> {
         anyhow::bail!("{repo} is already in the list");
     }
     let mut t = toml_edit::Table::new();
-    t.insert(
-        "url",
-        toml_edit::value(format!("https://github.com/{repo}")),
-    );
+    t.insert("url", toml_edit::value(repo.web_url()));
     repos.push(t);
     write_doc(path, &doc)?;
     Ok(repo)
@@ -229,6 +259,17 @@ pub struct Settings {
     pub backup_dir: String,
     pub auto_run: bool,
     pub check_on_start: bool,
+    /// Other git hosts, in the order shown.
+    pub hosts: Vec<HostSetting>,
+}
+
+/// One row of "Other git hosts" in the desktop app.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostSetting {
+    pub host: String,
+    /// None: detect automatically.
+    pub kind: Option<crate::forge::ForgeKind>,
+    pub token: String,
 }
 
 impl Settings {
@@ -249,6 +290,15 @@ impl Settings {
                 .unwrap_or_default(),
             auto_run: cfg.gui.auto_run,
             check_on_start: cfg.gui.check_on_start,
+            hosts: cfg
+                .hosts
+                .iter()
+                .map(|(h, c)| HostSetting {
+                    host: h.clone(),
+                    kind: c.kind,
+                    token: s(&c.token),
+                })
+                .collect(),
         }
     }
 }
@@ -305,5 +355,73 @@ pub fn save_settings(path: &Path, s: &Settings) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("`gui` in the config must be a [gui] table"))?;
     g.insert("auto_run", toml_edit::value(s.auto_run));
     g.insert("check_on_start", toml_edit::value(s.check_on_start));
+    save_hosts(&mut doc, &s.hosts)?;
     write_doc(path, &doc)
+}
+
+/// Writes `[hosts."<host>"]` tables: one per row with a host name, removing
+/// hosts no longer listed. Rows without a token or type are dropped.
+fn save_hosts(doc: &mut toml_edit::DocumentMut, rows: &[HostSetting]) -> Result<()> {
+    let rows: Vec<&HostSetting> = rows
+        .iter()
+        .filter(|r| {
+            !host_name(&r.host).is_empty() && (r.kind.is_some() || !r.token.trim().is_empty())
+        })
+        .collect();
+    if rows.is_empty() && !doc.contains_key("hosts") {
+        return Ok(());
+    }
+    let hosts = doc
+        .entry("hosts")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("`hosts` in the config must be a [hosts] table"))?;
+    hosts.set_implicit(true);
+    let keep: Vec<String> = rows.iter().map(|r| host_name(&r.host)).collect();
+    let old: Vec<String> = hosts.iter().map(|(k, _)| k.to_string()).collect();
+    for k in old {
+        if !keep.iter().any(|h| h.eq_ignore_ascii_case(&k)) {
+            hosts.remove(&k);
+        }
+    }
+    for r in rows {
+        let name = host_name(&r.host);
+        let existing = hosts
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+            .map(|(k, _)| k.to_string());
+        let key = existing.unwrap_or(name);
+        let t = hosts
+            .entry(&key)
+            .or_insert_with(toml_edit::table)
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("[hosts.\"{key}\"] must be a table"))?;
+        let token = r.token.trim();
+        if token.is_empty() {
+            t.remove("token");
+        } else {
+            t.insert("token", toml_edit::value(token));
+        }
+        match r.kind {
+            Some(k) => {
+                t.insert("type", toml_edit::value(k.as_str()));
+            }
+            None => {
+                t.remove("type");
+            }
+        }
+    }
+    if hosts.is_empty() {
+        doc.remove("hosts");
+    }
+    Ok(())
+}
+
+/// Accepts `git.example.com` or a pasted link like `https://git.example.com/x`.
+pub fn host_name(input: &str) -> String {
+    let s = input.trim();
+    let s = s.split_once("://").map(|(_, r)| r).unwrap_or(s);
+    let s = s.split('/').next().unwrap_or("");
+    let s = s.rsplit('@').next().unwrap_or(s);
+    s.to_ascii_lowercase()
 }

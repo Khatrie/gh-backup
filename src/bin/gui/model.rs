@@ -162,6 +162,7 @@ pub fn health(known: Option<&Entry>) -> Health {
         Some(RepoStatus::NotFound) => Health::Down("not found"),
         Some(RepoStatus::Blocked { .. }) => Health::Down("blocked"),
         Some(RepoStatus::Disabled) => Health::Down("disabled"),
+        Some(RepoStatus::HostDown { .. }) => Health::Down("server offline"),
     }
 }
 

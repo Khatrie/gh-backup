@@ -27,6 +27,12 @@ fn add_freeze_remove_keep_comments_and_other_settings() {
     // Same repo, different spelling and case: refused.
     assert!(config::add_repo(&p, "acme/website").is_err());
 
+    // Other hosts are kept as their own link.
+    let m = config::add_repo(&p, "https://git.leonida.now/leonida/mandy/pulls/3").unwrap();
+    assert_eq!(m.to_string(), "git.leonida.now/leonida/mandy");
+    assert!(config::add_repo(&p, "git@git.leonida.now:leonida/mandy.git").is_err());
+    assert!(config::remove_repo(&p, &m).unwrap());
+
     config::set_frozen(&p, &RepoRef::parse("acme/website").unwrap(), true).unwrap();
     let (cfg, _) = config::load(Some(&p)).unwrap();
     assert_eq!(cfg.repos.len(), 2);
@@ -62,7 +68,7 @@ fn add_creates_the_file_when_missing() {
 fn bad_link_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let p = write(&dir, EXISTING);
-    assert!(config::add_repo(&p, "https://gitlab.com/a/b").is_err());
+    assert!(config::add_repo(&p, "https://gitlab.com/onlyone").is_err());
     assert_eq!(config::load(Some(&p)).unwrap().0.repos.len(), 1);
 }
 
@@ -80,6 +86,24 @@ fn settings_round_trip_and_keep_the_rest() {
         backup_dir: "E:/gh".into(),
         auto_run: true,
         check_on_start: false,
+        hosts: vec![
+            config::HostSetting {
+                host: "https://Git.Example.com/some/repo".into(),
+                kind: Some(gh_backup::forge::ForgeKind::Gitea),
+                token: " tok1 ".into(),
+            },
+            config::HostSetting {
+                host: "gitlab.example.org".into(),
+                kind: None,
+                token: "tok2".into(),
+            },
+            // No token, no type: not saved.
+            config::HostSetting {
+                host: "plain.example.net".into(),
+                kind: None,
+                token: String::new(),
+            },
+        ],
     };
     config::save_settings(&p, &s).unwrap();
     let (cfg, _) = config::load(Some(&p)).unwrap();
@@ -91,6 +115,14 @@ fn settings_round_trip_and_keep_the_rest() {
     assert_eq!(back.recheck_delay_secs, 30);
     assert_eq!(back.backup_dir, "E:/gh");
     assert!(back.auto_run && !back.check_on_start);
+    assert_eq!(cfg.token_for("git.example.com").as_deref(), Some("tok1"));
+    assert_eq!(
+        cfg.host("GIT.example.com").and_then(|h| h.kind),
+        Some(gh_backup::forge::ForgeKind::Gitea)
+    );
+    assert_eq!(cfg.token_for("gitlab.example.org").as_deref(), Some("tok2"));
+    assert!(cfg.host("plain.example.net").is_none());
+    assert_eq!(back.hosts.len(), 2);
     assert_eq!(cfg.repos.len(), 1);
     let text = std::fs::read_to_string(&p).unwrap();
     assert!(text.contains("# the main site"));

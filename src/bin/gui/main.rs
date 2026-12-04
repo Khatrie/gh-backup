@@ -241,10 +241,13 @@ impl App {
                 Msg::TestResult(kind, res) => {
                     if let Some(f) = &mut self.settings {
                         let slot = match kind {
-                            TestKind::GitHub => &mut f.github_test,
-                            TestKind::Discord => &mut f.discord_test,
+                            TestKind::GitHub => Some(&mut f.github_test),
+                            TestKind::Discord => Some(&mut f.discord_test),
+                            TestKind::Host(i) => f.host_tests.get_mut(i),
                         };
-                        *slot = settings::TestState::Done(res);
+                        if let Some(slot) = slot {
+                            *slot = settings::TestState::Done(res);
+                        }
                     }
                 }
                 Msg::Finished => {
@@ -289,6 +292,13 @@ impl App {
                 form.github_test = settings::TestState::Running;
                 self.worker
                     .test_github(form.s.github_token.trim().to_string());
+            }
+            settings::Outcome::TestHost(i) => {
+                if let (Some(h), Some(t)) = (form.s.hosts.get(i), form.host_tests.get_mut(i)) {
+                    *t = settings::TestState::Running;
+                    self.worker
+                        .test_host(i, h.host.clone(), h.kind, h.token.trim().to_string());
+                }
             }
             settings::Outcome::TestDiscord => {
                 form.discord_test = settings::TestState::Running;
@@ -385,7 +395,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("gh-backup").strong());
-            ui.label(RichText::new("GitHub repository backups").color(muted(ui)));
+            ui.label(RichText::new("Git repository backups").color(muted(ui)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.pending_jobs > 0 {
                     ui.spinner();
@@ -403,7 +413,7 @@ impl App {
         ui.horizontal(|ui| {
             let edit = ui.add(
                 TextEdit::singleline(&mut self.add_text)
-                    .hint_text("Paste a GitHub link or owner/repo to back it up")
+                    .hint_text("Paste a repo link (GitHub, GitLab, Gitea, Forgejo or any git host) to back it up")
                     .desired_width(420.0),
             );
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -432,7 +442,7 @@ impl App {
             if ui
                 .add_enabled(has_rows, egui::Button::new("🔄 Check all"))
                 .on_hover_text(
-                    "Ask GitHub whether each repo is still up. Doesn't back anything up.",
+                    "Ask each repo's host whether it is still up. Doesn't back anything up.",
                 )
                 .clicked()
             {
@@ -479,7 +489,7 @@ impl App {
                 }
                 if ui
                     .button("⚙ Settings")
-                    .on_hover_text("GitHub token, Discord alerts and schedule")
+                    .on_hover_text("Tokens, Discord alerts and schedule")
                     .clicked()
                 {
                     self.open_settings();
@@ -491,7 +501,8 @@ impl App {
         });
 
         // Warnings
-        let token = self.snap.cfg.github_token().is_some();
+        let token = self.snap.cfg.github_token().is_some()
+            || !self.snap.rows.iter().any(|r| r.repo.is_github());
         let discord = self.snap.cfg.discord.resolve().is_some();
         if !token || !discord || !self.snap.problems.is_empty() || !self.snap.bad_urls.is_empty() {
             ui.add_space(6.0);
@@ -539,7 +550,7 @@ impl App {
                 ui.add_space(80.0);
                 ui.heading("No repositories yet");
                 ui.add_space(6.0);
-                ui.label("Paste a GitHub link above and press Add repo to start backing it up.");
+                ui.label("Paste a repo link above and press Add repo to start backing it up.");
             });
             return;
         }
@@ -786,8 +797,11 @@ impl App {
                 });
             });
             ui.hyperlink_to(
-                format!("github.com/{}", row.repo),
-                format!("https://github.com/{}", row.repo),
+                row.repo
+                    .web_url()
+                    .trim_start_matches("https://")
+                    .to_string(),
+                row.repo.web_url(),
             );
             if let Some(d) = row.backup.as_ref().and_then(|b| b.description.as_ref()) {
                 ui.label(RichText::new(d).italics().color(muted(ui)));

@@ -1,9 +1,11 @@
-//! The Settings window: GitHub token, Discord bot and check interval, with
+//! The Settings window: GitHub token, tokens for other git hosts, Discord bot
+//! and check interval, with
 //! buttons to the pages where the tokens are made and to test them.
 
 use base64::Engine;
 use eframe::egui::{self, Color32, OpenUrl, RichText, TextEdit, Ui};
-use gh_backup::config::Settings;
+use gh_backup::config::{HostSetting, Settings};
+use gh_backup::forge::ForgeKind;
 
 const GITHUB_NEW_TOKEN: &str = "https://github.com/settings/personal-access-tokens/new";
 const GITHUB_NEW_CLASSIC: &str =
@@ -21,6 +23,9 @@ pub struct Form {
     show_discord: bool,
     pub github_test: TestState,
     pub discord_test: TestState,
+    /// One per row of `s.hosts`.
+    pub host_tests: Vec<TestState>,
+    show_host: Vec<bool>,
 }
 
 #[derive(Default)]
@@ -36,6 +41,7 @@ pub enum Outcome {
     Save,
     Cancel,
     TestGitHub,
+    TestHost(usize),
     TestDiscord,
     OpenConfigFile,
 }
@@ -49,7 +55,103 @@ impl Form {
             show_discord: false,
             github_test: TestState::Idle,
             discord_test: TestState::Idle,
+            host_tests: Vec::new(),
+            show_host: Vec::new(),
         }
+    }
+
+    /// "Other git hosts": one row per host with type, token and Test.
+    fn hosts_ui(&mut self, ui: &mut Ui, colors: Colors) -> Option<Outcome> {
+        let mut out = None;
+        let n = self.s.hosts.len();
+        self.host_tests.resize_with(n, TestState::default);
+        self.show_host.resize(n, false);
+        section(ui, "Other git hosts");
+        ui.label(
+            "Repos on GitLab, Gitea, Forgejo or any other git server work without setup when they are public.              Add a host here to give it a token (for private repos or higher limits), or to set its type if              it isn't recognised.",
+        );
+        ui.add_space(4.0);
+        let mut remove = None;
+        for i in 0..n {
+            let id = ui.scope_id().with(("host", i));
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(520.0);
+                let h: &mut HostSetting = &mut self.s.hosts[i];
+                ui.horizontal(|ui| {
+                    ui.label("Host");
+                    ui.add(
+                        TextEdit::singleline(&mut h.host)
+                            .hint_text("git.example.com")
+                            .desired_width(200.0),
+                    );
+                    egui::ComboBox::from_id_salt(id.with("kind"))
+                        .selected_text(
+                            h.kind
+                                .map(ForgeKind::label)
+                                .unwrap_or("Detect automatically"),
+                        )
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut h.kind, None, "Detect automatically");
+                            for k in ForgeKind::ALL {
+                                let label = if k == ForgeKind::GitHub {
+                                    "GitHub Enterprise"
+                                } else {
+                                    k.label()
+                                };
+                                ui.selectable_value(&mut h.kind, Some(k), label);
+                            }
+                        });
+                    if ui
+                        .small_button("🗑")
+                        .on_hover_text("Remove this host")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                });
+                secret_field(
+                    ui,
+                    &mut h.token,
+                    &mut self.show_host[i],
+                    "Access token (optional)",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let host = gh_backup::config::host_name(&h.host);
+                    if let Some(url) = new_token_url(&host, h.kind)
+                        && ui
+                            .button(format!("🌐 Create a token on {host}"))
+                            .on_hover_text(&url)
+                            .clicked()
+                    {
+                        open(ui, &url);
+                    }
+                    let can_test = !host.is_empty()
+                        && !h.token.trim().is_empty()
+                        && h.kind != Some(ForgeKind::Plain)
+                        && !matches!(self.host_tests[i], TestState::Running);
+                    if ui
+                        .add_enabled(can_test, egui::Button::new("Test"))
+                        .clicked()
+                    {
+                        out = Some(Outcome::TestHost(i));
+                    }
+                });
+                test_line(ui, &self.host_tests[i], colors);
+            });
+        }
+        if let Some(i) = remove {
+            self.s.hosts.remove(i);
+            self.host_tests.remove(i);
+            self.show_host.remove(i);
+        }
+        if ui.button("➕ Add a host").clicked() {
+            self.s.hosts.push(HostSetting::default());
+        }
+        hint(
+            ui,
+            "A read-only token is enough. Gitea/Forgejo: Settings > Applications > Generate New Token, with              repository and issue Read access. GitLab: Preferences > Access tokens, with the read_api and              read_repository scopes. Hosts without a token are saved only if a type is chosen.",
+        );
+        out
     }
 
     pub fn changed(&self) -> bool {
@@ -112,6 +214,12 @@ impl Form {
                      Generate, copy the token and paste it above.",
                 );
                 test_line(ui, &self.github_test, colors);
+                ui.add_space(14.0);
+
+                // ---- Other hosts
+                if let Some(o) = self.hosts_ui(ui, colors) {
+                    out = o;
+                }
                 ui.add_space(14.0);
 
                 // ---- Discord
@@ -248,7 +356,7 @@ impl Form {
                             .suffix(" s"),
                     );
                 });
-                hint(ui, "Avoids false alarms from short GitHub hiccups. 0 alerts straight away.");
+                hint(ui, "Avoids false alarms from short hiccups on the host. 0 alerts straight away.");
                 ui.add_space(4.0);
                 ui.checkbox(&mut self.s.auto_run, "Turn on \"Back up automatically\" when the app opens");
                 ui.checkbox(&mut self.s.check_on_start, "Check every repo's status when the app opens");
@@ -288,6 +396,26 @@ impl Form {
             });
         });
         out
+    }
+}
+
+/// The page where a token is made, for hosts whose type is known or guessable.
+fn new_token_url(host: &str, kind: Option<ForgeKind>) -> Option<String> {
+    if host.is_empty() {
+        return None;
+    }
+    let kind = kind.or(match host {
+        "gitlab.com" => Some(ForgeKind::GitLab),
+        "codeberg.org" => Some(ForgeKind::Gitea),
+        _ => None,
+    })?;
+    match kind {
+        ForgeKind::Gitea => Some(format!("https://{host}/user/settings/applications")),
+        ForgeKind::GitLab => Some(format!(
+            "https://{host}/-/user_settings/personal_access_tokens"
+        )),
+        ForgeKind::GitHub => Some(format!("https://{host}/settings/tokens")),
+        ForgeKind::Plain => None,
     }
 }
 

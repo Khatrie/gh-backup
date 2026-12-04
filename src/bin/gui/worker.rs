@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 #[derive(Clone, Debug)]
 pub enum JobKind {
-    /// Ask GitHub whether these repos are still up (no backup).
+    /// Ask each repo's host whether it is still up (no backup).
     Check(Vec<RepoRef>),
     /// Back up one repo now (even without checking first).
     Backup(RepoRef),
@@ -48,6 +48,8 @@ pub enum Msg {
 pub enum TestKind {
     GitHub,
     Discord,
+    /// Row `i` of "Other git hosts".
+    Host(usize),
 }
 
 pub struct Worker {
@@ -74,6 +76,20 @@ impl Worker {
                 "Works: signed in as {}",
                 user["login"].as_str().unwrap_or("?")
             ))
+        });
+    }
+
+    pub fn test_host(
+        &self,
+        i: usize,
+        host: String,
+        kind: Option<gh_backup::forge::ForgeKind>,
+        token: String,
+    ) {
+        self.spawn_test(TestKind::Host(i), async move {
+            gh_backup::forge::test_token(&host, kind, &token)
+                .await
+                .map_err(|e| format!("{e:#}"))
         });
     }
 
@@ -134,10 +150,6 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
 }
 
 async fn run_job(job: Job, send: &(dyn Fn(Msg) + Sync)) {
-    let gh = match GitHub::new(job.cfg.github_token()) {
-        Ok(g) => g,
-        Err(e) => return send(Msg::Log(Level::Error, format!("{e:#}"))),
-    };
     let dir = &job.backup_dir;
     let mut on_event = |e: Event| handle_event(e, send);
     match job.kind {
@@ -145,7 +157,7 @@ async fn run_job(job: Job, send: &(dyn Fn(Msg) + Sync)) {
             for r in &repos {
                 send(Msg::Busy(r.key(), Some("Checking…")));
             }
-            match runner::check(&job.cfg, &gh, dir, &repos).await {
+            match runner::check(&job.cfg, dir, &repos).await {
                 Ok(checks) => {
                     for c in checks {
                         log_check(&c, send);
@@ -158,11 +170,11 @@ async fn run_job(job: Job, send: &(dyn Fn(Msg) + Sync)) {
             }
         }
         JobKind::Backup(repo) => {
-            runner::backup_one(&gh, &repo, dir, &mut on_event).await;
+            runner::backup_one(&job.cfg, &repo, dir, &mut on_event).await;
         }
         JobKind::RunAll => {
             send(Msg::Log(Level::Info, "Checking all repositories…".into()));
-            match runner::run_pass(&job.cfg, &gh, dir, &mut on_event).await {
+            match runner::run_pass(&job.cfg, dir, &mut on_event).await {
                 Ok(r) => send(Msg::Log(
                     if r.failed == 0 {
                         Level::Good

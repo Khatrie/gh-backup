@@ -1,8 +1,7 @@
 //! Releases: save each release's details and downloadable files, and recreate
-//! them on a new GitHub repo.
+//! them on a new GitHub, Gitea or Forgejo repo.
 
-use crate::github::GitHub;
-use crate::repo_ref::RepoRef;
+use crate::forge::{ForgeKind, Remote};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -52,11 +51,16 @@ fn safe_file_name(name: &str) -> String {
 
 /// Saves every release into `dir/releases/<tag>/` with `release.json` and its
 /// files under `assets/`. `releases/index.json` lists them all.
-pub async fn save_releases(gh: &GitHub, repo: &RepoRef, dir: &Path) -> Result<Saved> {
+pub async fn save_releases(remote: &Remote, dir: &Path) -> Result<Saved> {
+    let repo = &remote.repo;
+    let Some(gh) = &remote.api else {
+        anyhow::bail!("no API for {repo}");
+    };
     let list = gh
-        .get_all(&format!("/repos/{}/{}/releases", repo.owner, repo.name))
+        .get_all(&format!("{}/releases", remote.repo_path()))
         .await
         .context("could not list releases")?;
+    let list: Vec<Value> = list.iter().map(|r| normalize(remote.kind, r)).collect();
     let root = dir.join("releases");
     tokio::fs::create_dir_all(&root).await?;
     let mut saved = Saved {
@@ -90,7 +94,15 @@ pub async fn save_releases(gh: &GitHub, repo: &RepoRef, dir: &Path) -> Result<Sa
         }
         for a in &assets {
             let name = safe_file_name(a["name"].as_str().unwrap_or("asset"));
-            let url = a["url"].as_str().context("release asset without url")?;
+            // GitHub: API url (needs the octet-stream Accept). Gitea/Forgejo:
+            // browser_download_url. GitLab links: direct_asset_url or url.
+            let url = a["url"]
+                .as_str()
+                .filter(|_| remote.kind == ForgeKind::GitHub)
+                .or(a["browser_download_url"].as_str())
+                .or(a["direct_asset_url"].as_str())
+                .or(a["url"].as_str())
+                .context("release asset without url")?;
             let n = gh
                 .download(url, &adir.join(&name))
                 .await
@@ -116,9 +128,40 @@ pub async fn save_releases(gh: &GitHub, repo: &RepoRef, dir: &Path) -> Result<Sa
     Ok(saved)
 }
 
-/// Recreates the backed-up releases (oldest first) with their files on `target`.
-/// Tags must already be pushed. Releases whose tag already has a release are skipped.
-pub async fn restore_releases(gh: &GitHub, backup_dir: &Path, target: &RepoRef) -> Result<()> {
+/// Gives a GitLab release the GitHub field names the rest of the code uses
+/// (the original fields are kept too). GitHub and Gitea already match.
+fn normalize(kind: ForgeKind, r: &Value) -> Value {
+    if kind != ForgeKind::GitLab {
+        return r.clone();
+    }
+    let mut v = r.clone();
+    v["body"] = r["description"].clone();
+    v["target_commitish"] = r["commit"]["id"].clone();
+    v["draft"] = json!(false);
+    v["prerelease"] = json!(r["upcoming_release"].as_bool().unwrap_or(false));
+    v["published_at"] = r["released_at"].clone();
+    // Source archives are generated from the tag, so only links are files.
+    v["assets"] = r["assets"]["links"].clone();
+    v
+}
+
+/// Recreates the backed-up releases (oldest first) with their files on `target`
+/// (GitHub, Gitea or Forgejo). Tags must already be pushed. Releases whose tag
+/// already has a release are skipped.
+pub async fn restore_releases(target: &Remote, backup_dir: &Path) -> Result<()> {
+    let Some(gh) = &target.api else {
+        anyhow::bail!("no API for {}", target.repo);
+    };
+    if !matches!(target.kind, ForgeKind::GitHub | ForgeKind::Gitea) {
+        println!(
+            "note: releases can only be recreated on GitHub, Gitea and Forgejo; their files are in {}",
+            backup_dir.join("releases").display()
+        );
+        return Ok(());
+    }
+    let is_gitea = target.kind == ForgeKind::Gitea;
+    let base = target.repo_path();
+    let repo_label = target.repo.to_string();
     let index_path = backup_dir.join("releases/index.json");
     let Ok(text) = std::fs::read_to_string(&index_path) else {
         return Ok(()); // backup made before releases were supported, or none
@@ -128,12 +171,12 @@ pub async fn restore_releases(gh: &GitHub, backup_dir: &Path, target: &RepoRef) 
         return Ok(());
     }
     let existing: std::collections::HashSet<String> = gh
-        .get_all(&format!("/repos/{}/{}/releases", target.owner, target.name))
+        .get_all(&format!("{base}/releases"))
         .await?
         .iter()
         .filter_map(|r| r["tag_name"].as_str().map(String::from))
         .collect();
-    println!("Recreating {} releases on {target}", index.len());
+    println!("Recreating {} releases on {repo_label}", index.len());
     // GitHub lists newest first; create oldest first so ordering looks right.
     for entry in index.iter().rev() {
         let folder = entry["folder"].as_str().unwrap_or_default();
@@ -145,7 +188,7 @@ pub async fn restore_releases(gh: &GitHub, backup_dir: &Path, target: &RepoRef) 
             println!("  {tag}: already exists, skipped");
             continue;
         }
-        let body = json!({
+        let mut body = json!({
             "tag_name": tag,
             "target_commitish": rel["target_commitish"],
             "name": rel["name"],
@@ -155,13 +198,13 @@ pub async fn restore_releases(gh: &GitHub, backup_dir: &Path, target: &RepoRef) 
             // Don't let GitHub move the "Latest" badge around while restoring old ones.
             "make_latest": "false",
         });
-        let created = match gh
-            .post_json(
-                &format!("/repos/{}/{}/releases", target.owner, target.name),
-                &body,
-            )
-            .await
-        {
+        if is_gitea {
+            body.as_object_mut().unwrap().remove("make_latest");
+            if body["body"].is_null() {
+                body["body"] = json!("");
+            }
+        }
+        let created = match gh.post_json(&format!("{base}/releases"), &body).await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("  {tag}: could not recreate: {e}");
@@ -186,35 +229,41 @@ pub async fn restore_releases(gh: &GitHub, backup_dir: &Path, target: &RepoRef) 
         for f in files {
             let name = f.file_name().unwrap().to_string_lossy().to_string();
             let bytes = tokio::fs::read(&f).await?;
-            let url = format!("{upload_base}?name={}", url_encode(&name));
-            match gh.upload(&url, bytes, "application/octet-stream").await {
+            let res = if is_gitea {
+                let url = format!(
+                    "{base}/releases/{}/assets?name={}",
+                    created["id"],
+                    url_encode(&name)
+                );
+                gh.upload_form(&url, "attachment", &name, bytes).await
+            } else {
+                let url = format!("{upload_base}?name={}", url_encode(&name));
+                gh.upload(&url, bytes, "application/octet-stream").await
+            };
+            match res {
                 Ok(_) => {}
                 Err(e) => eprintln!("  {tag}: could not upload {name}: {e}"),
             }
         }
         println!("  {tag} -> {}", created["html_url"].as_str().unwrap_or("?"));
     }
-    // Mark the release that was "Latest" on the original repo.
+    // Mark the release that was "Latest" on the original repo (GitHub only;
+    // Gitea shows the newest one as latest by itself).
+    if is_gitea {
+        return Ok(());
+    }
     if let Some(latest) = index
         .iter()
         .find(|r| r["draft"] != true && r["prerelease"] != true)
     {
         let tag = latest["tag_name"].as_str().unwrap_or_default();
         if let Ok(rel) = gh
-            .get_json(&format!(
-                "/repos/{}/{}/releases/tags/{}",
-                target.owner,
-                target.name,
-                url_encode(tag)
-            ))
+            .get_json(&format!("{base}/releases/tags/{}", url_encode(tag)))
             .await
         {
             let _ = gh
                 .patch_json(
-                    &format!(
-                        "/repos/{}/{}/releases/{}",
-                        target.owner, target.name, rel["id"]
-                    ),
+                    &format!("{base}/releases/{}", rel["id"]),
                     &json!({ "make_latest": "true" }),
                 )
                 .await;
