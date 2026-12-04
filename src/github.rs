@@ -1,0 +1,299 @@
+//! Minimal GitHub REST client: JSON GETs with pagination and rate-limit waits.
+
+use anyhow::{Context, Result, bail};
+use reqwest::{Client, Response, StatusCode, header};
+use serde_json::Value;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const API: &str = "https://api.github.com";
+
+#[derive(Clone)]
+pub struct GitHub {
+    http: Client,
+    token: Option<String>,
+    api_base: String,
+}
+
+/// Request body.
+pub enum Body<'a> {
+    None,
+    Json(&'a Value),
+    Bytes(Vec<u8>, &'a str),
+}
+
+/// Error for a request that returned a non-success status we chose not to retry.
+#[derive(Debug)]
+pub struct HttpError {
+    pub status: StatusCode,
+    pub url: String,
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let snippet: String = self.body.chars().take(300).collect();
+        write!(
+            f,
+            "GitHub returned {} for {}: {}",
+            self.status, self.url, snippet
+        )
+    }
+}
+impl std::error::Error for HttpError {}
+
+impl GitHub {
+    pub fn new(token: Option<String>) -> Result<Self> {
+        Self::with_api_base(token, API)
+    }
+
+    /// Same as `new` but against another API root (used by tests).
+    pub fn with_api_base(token: Option<String>, api_base: &str) -> Result<Self> {
+        let http = Client::builder()
+            .user_agent(concat!("gh-backup/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(30))
+            // Per-read timeout rather than a total one, so big release files can download.
+            .read_timeout(Duration::from_secs(120))
+            .build()?;
+        Ok(Self {
+            http,
+            token,
+            api_base: api_base.trim_end_matches('/').to_string(),
+        })
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    fn full_url(&self, path_or_url: &str) -> String {
+        if path_or_url.starts_with("http") {
+            path_or_url.to_string()
+        } else {
+            format!("{}{path_or_url}", self.api_base)
+        }
+    }
+
+    /// Sends a request, waiting out rate limits (up to about an hour) and retrying
+    /// transient errors a few times.
+    pub async fn send(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        accept: &str,
+        body: &Body<'_>,
+    ) -> Result<Response> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut req = self
+                .http
+                .request(method.clone(), url)
+                .header(header::ACCEPT, accept)
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(t) = &self.token {
+                req = req.bearer_auth(t);
+            }
+            match body {
+                Body::None => {}
+                Body::Json(v) => req = req.json(v),
+                Body::Bytes(b, ct) => req = req.header(header::CONTENT_TYPE, *ct).body(b.clone()),
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) if attempt < 4 => {
+                    eprintln!("  network error ({e}), retrying");
+                    tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
+                    continue;
+                }
+                Err(e) => return Err(e).with_context(|| format!("request to {url} failed")),
+            };
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+            let remaining = resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let reset = resp
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let retry_after = resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let rate_limited = (status == StatusCode::FORBIDDEN
+                || status == StatusCode::TOO_MANY_REQUESTS)
+                && (remaining == Some(0) || retry_after.is_some());
+            if rate_limited && attempt < 6 {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let wait = retry_after
+                    .or_else(|| reset.map(|r| r.saturating_sub(now) + 2))
+                    .unwrap_or(60)
+                    .min(3700);
+                let hint = if self.token.is_none() {
+                    " (set GITHUB_TOKEN to get a much higher limit)"
+                } else {
+                    ""
+                };
+                eprintln!("  GitHub rate limit hit, waiting {wait}s{hint}");
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                continue;
+            }
+            if status.is_server_error() && attempt < 4 {
+                tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
+                continue;
+            }
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HttpError {
+                status,
+                url: url.to_string(),
+                body,
+            }
+            .into());
+        }
+    }
+
+    pub async fn get_json(&self, path: &str) -> Result<Value> {
+        let url = self.full_url(path);
+        let resp = self
+            .send(
+                reqwest::Method::GET,
+                &url,
+                "application/vnd.github+json",
+                &Body::None,
+            )
+            .await?;
+        Ok(resp.json().await?)
+    }
+
+    /// GET with a custom media type, returning the raw text (used for diffs).
+    pub async fn get_text(&self, path: &str, accept: &str) -> Result<String> {
+        let url = self.full_url(path);
+        let resp = self
+            .send(reqwest::Method::GET, &url, accept, &Body::None)
+            .await?;
+        Ok(resp.text().await?)
+    }
+
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send_json(reqwest::Method::POST, path, body).await
+    }
+
+    pub async fn patch_json(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send_json(reqwest::Method::PATCH, path, body).await
+    }
+
+    pub async fn put_json(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send_json(reqwest::Method::PUT, path, body).await
+    }
+
+    async fn send_json(&self, method: reqwest::Method, path: &str, body: &Value) -> Result<Value> {
+        let url = self.full_url(path);
+        let resp = self
+            .send(
+                method,
+                &url,
+                "application/vnd.github+json",
+                &Body::Json(body),
+            )
+            .await?;
+        Ok(resp.json().await?)
+    }
+
+    /// Streams a file (e.g. a release asset) to disk. Returns the byte count.
+    pub async fn download(&self, url: &str, dest: &std::path::Path) -> Result<u64> {
+        use tokio::io::AsyncWriteExt;
+        let url = self.full_url(url);
+        let mut resp = self
+            .send(
+                reqwest::Method::GET,
+                &url,
+                "application/octet-stream",
+                &Body::None,
+            )
+            .await?;
+        let tmp = dest.with_extension("part");
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        let mut n = 0u64;
+        while let Some(chunk) = resp.chunk().await.context("download interrupted")? {
+            f.write_all(&chunk).await?;
+            n += chunk.len() as u64;
+        }
+        f.flush().await?;
+        drop(f);
+        tokio::fs::rename(&tmp, dest).await?;
+        Ok(n)
+    }
+
+    /// Uploads raw bytes with POST and returns the JSON reply (release assets).
+    pub async fn upload(&self, url: &str, bytes: Vec<u8>, content_type: &str) -> Result<Value> {
+        let url = self.full_url(url);
+        let resp = self
+            .send(
+                reqwest::Method::POST,
+                &url,
+                "application/vnd.github+json",
+                &Body::Bytes(bytes, content_type),
+            )
+            .await?;
+        Ok(resp.json().await?)
+    }
+
+    /// Follows `Link: rel="next"` headers and concatenates all array pages.
+    pub async fn get_all(&self, path: &str) -> Result<Vec<Value>> {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let mut url = Some(self.full_url(&format!("{path}{sep}per_page=100")));
+        let mut out = Vec::new();
+        while let Some(u) = url.take() {
+            let resp = self
+                .send(
+                    reqwest::Method::GET,
+                    &u,
+                    "application/vnd.github+json",
+                    &Body::None,
+                )
+                .await?;
+            url = next_link(resp.headers());
+            match resp.json::<Value>().await? {
+                Value::Array(items) => out.extend(items),
+                other => bail!("expected a list from {u}, got: {other}"),
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn next_link(headers: &header::HeaderMap) -> Option<String> {
+    let link = headers.get(header::LINK)?.to_str().ok()?;
+    link.split(',').find_map(|part| {
+        let (url, rel) = part.split_once(';')?;
+        if rel.contains("rel=\"next\"") {
+            Some(
+                url.trim()
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    })
+}
+
+/// True if the error is an HTTP response with the given status.
+pub fn is_status(err: &anyhow::Error, status: StatusCode) -> bool {
+    err.downcast_ref::<HttpError>()
+        .is_some_and(|e| e.status == status)
+}

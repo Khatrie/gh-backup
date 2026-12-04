@@ -1,0 +1,29 @@
+# gh-backup configuration. Copy to gh-backup.toml (next to the program or in the
+# folder you run it from) and edit.
+
+# Where backups go. Relative paths are relative to this file.
+# Leave it out to use a `backups` folder next to the program.
+# backup_dir = "D:/GitHubBackups"
+
+[github]
+# A personal access token. Needed for private repos, and strongly recommended
+# for public ones (60 API calls/hour without one, 5,000 with).
+# Better: set the GITHUB_TOKEN environment variable instead of writing it here.
+# token = "github_pat_..."
+
+[[repos]]
+url = "https://github.com/owner/repo"
+
+[[repos]]
+url = "https://github.com/owner/another-repo"
+
+[discord]
+# Bot token and channel for "repo went down" alerts. Prefer the env vars
+# DISCORD_BOT_TOKEN and DISCORD_CHANNEL_ID so the secret stays out of this file.
+# bot_token  = "..."
+# channel_id = "123456789012345678"
+# mention    = "<@YOUR_USER_ID>"   # optional ping on down alerts
+
+[monitor]
+interval_secs      = 3600   # how often `gh-backup daemon` checks and backs up
+recheck_delay_secs = 60     # confirm a repo is really down before alerting
