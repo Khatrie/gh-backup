@@ -86,6 +86,7 @@ fn settings_round_trip_and_keep_the_rest() {
         backup_dir: "E:/gh".into(),
         auto_run: true,
         check_on_start: false,
+        parallel_downloads: 12,
         hosts: vec![
             config::HostSetting {
                 host: "https://Git.Example.com/some/repo".into(),
@@ -115,6 +116,7 @@ fn settings_round_trip_and_keep_the_rest() {
     assert_eq!(back.recheck_delay_secs, 30);
     assert_eq!(back.backup_dir, "E:/gh");
     assert!(back.auto_run && !back.check_on_start);
+    assert_eq!(back.parallel_downloads, 12);
     assert_eq!(cfg.token_for("git.example.com").as_deref(), Some("tok1"));
     assert_eq!(
         cfg.host("GIT.example.com").and_then(|h| h.kind),

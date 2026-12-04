@@ -14,7 +14,6 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 pub const BUNDLE: &str = "repo.bundle";
-const PR_CONCURRENCY: usize = 4;
 
 pub struct Summary {
     pub path: PathBuf,
@@ -534,7 +533,9 @@ async fn save_pulls(
     }
     let total = to_fetch.len();
 
-    let sem = Arc::new(Semaphore::new(PR_CONCURRENCY));
+    // The client caps requests in flight; this just keeps a bounded number
+    // of PRs open at once.
+    let sem = Arc::new(Semaphore::new(api.parallel() * 2));
     let mut set = JoinSet::new();
     for number in to_fetch {
         let api = api.clone();
@@ -628,38 +629,62 @@ async fn save_pull(
     // Both GitHub and Gitea report the comment counts on the PR itself, which
     // saves a request per PR when there are none (big repos have thousands).
     let none = |key: &str| pull[key].as_u64() == Some(0);
-    let comments = if none("comments") {
-        Vec::new()
-    } else {
-        api.get_all(&format!("{base}/issues/{n}/comments")).await?
-    };
-    let reviews = api.get_all(&format!("{base}/pulls/{n}/reviews")).await?;
-    let review_comments = if none("review_comments") {
-        Vec::new()
-    } else if kind == ForgeKind::Gitea {
-        // Gitea lists inline comments per review.
-        let mut all = Vec::new();
-        for r in &reviews {
-            if r["comments_count"].as_u64() == Some(0) {
-                continue;
-            }
-            if let Some(id) = r["id"].as_u64() {
-                all.extend(
-                    api.get_all(&format!("{base}/pulls/{n}/reviews/{id}/comments"))
-                        .await?,
-                );
-            }
+    // The rest is independent: ask for it all at once (the client still caps
+    // how many requests are in flight).
+    let comments_fut = async {
+        if none("comments") {
+            Ok(Vec::new())
+        } else {
+            api.get_all(&format!("{base}/issues/{n}/comments")).await
         }
-        all
-    } else {
-        api.get_all(&format!("{base}/pulls/{n}/comments")).await?
+    };
+    let reviews_fut = async {
+        let reviews = api.get_all(&format!("{base}/pulls/{n}/reviews")).await?;
+        let review_comments = if none("review_comments") {
+            Vec::new()
+        } else if kind == ForgeKind::Gitea {
+            // Gitea lists inline comments per review.
+            let mut all = Vec::new();
+            for r in &reviews {
+                if r["comments_count"].as_u64() == Some(0) {
+                    continue;
+                }
+                if let Some(id) = r["id"].as_u64() {
+                    all.extend(
+                        api.get_all(&format!("{base}/pulls/{n}/reviews/{id}/comments"))
+                            .await?,
+                    );
+                }
+            }
+            all
+        } else {
+            api.get_all(&format!("{base}/pulls/{n}/comments")).await?
+        };
+        anyhow::Ok((reviews, review_comments))
     };
     let commits_path = if kind == ForgeKind::Gitea {
         format!("{base}/pulls/{n}/commits?verification=false&files=false")
     } else {
         format!("{base}/pulls/{n}/commits")
     };
-    let commits = match api.get_all(&commits_path).await {
+    let diff_fut = async {
+        if kind == ForgeKind::Gitea {
+            api.get_text(&format!("{base}/pulls/{n}.diff"), "text/plain")
+                .await
+        } else {
+            api.get_text(&format!("{base}/pulls/{n}"), "application/vnd.github.diff")
+                .await
+        }
+    };
+    let (comments, reviews, commits_res, diff) = tokio::join!(
+        comments_fut,
+        reviews_fut,
+        api.get_all(&commits_path),
+        diff_fut
+    );
+    let comments = comments?;
+    let (reviews, review_comments) = reviews?;
+    let commits = match commits_res {
         Ok(c) => c,
         Err(e) => {
             // The server already retried a few times. Rebuild the list from the
@@ -683,13 +708,6 @@ async fn save_pull(
                 }
             }
         }
-    };
-    let diff = if kind == ForgeKind::Gitea {
-        api.get_text(&format!("{base}/pulls/{n}.diff"), "text/plain")
-            .await
-    } else {
-        api.get_text(&format!("{base}/pulls/{n}"), "application/vnd.github.diff")
-            .await
     };
     match diff {
         Ok(diff) => tokio::fs::write(dir.join("diff.patch"), diff).await?,

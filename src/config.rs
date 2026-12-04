@@ -22,6 +22,30 @@ pub struct Config {
     pub monitor: crate::monitor::MonitorConfig,
     #[serde(default)]
     pub gui: GuiConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
+}
+
+/// `[backup]`: how backups download.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// How many requests to a host run at the same time (1 to 32).
+    pub parallel_downloads: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            parallel_downloads: 8,
+        }
+    }
+}
+
+impl BackupConfig {
+    pub fn parallel(&self) -> usize {
+        self.parallel_downloads.clamp(1, 32)
+    }
 }
 
 /// `[gui]`: desktop app preferences.
@@ -259,6 +283,8 @@ pub struct Settings {
     pub backup_dir: String,
     pub auto_run: bool,
     pub check_on_start: bool,
+    /// Requests to a host at the same time.
+    pub parallel_downloads: usize,
     /// Other git hosts, in the order shown.
     pub hosts: Vec<HostSetting>,
 }
@@ -290,6 +316,7 @@ impl Settings {
                 .unwrap_or_default(),
             auto_run: cfg.gui.auto_run,
             check_on_start: cfg.gui.check_on_start,
+            parallel_downloads: cfg.backup.parallel(),
             hosts: cfg
                 .hosts
                 .iter()
@@ -355,6 +382,15 @@ pub fn save_settings(path: &Path, s: &Settings) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("`gui` in the config must be a [gui] table"))?;
     g.insert("auto_run", toml_edit::value(s.auto_run));
     g.insert("check_on_start", toml_edit::value(s.check_on_start));
+    let b = doc
+        .entry("backup")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("`backup` in the config must be a [backup] table"))?;
+    b.insert(
+        "parallel_downloads",
+        toml_edit::value(s.parallel_downloads.clamp(1, 32) as i64),
+    );
     save_hosts(&mut doc, &s.hosts)?;
     write_doc(path, &doc)
 }

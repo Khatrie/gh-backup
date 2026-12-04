@@ -96,16 +96,19 @@ impl Remote {
         let base = repo.base_url();
         let api = match kind {
             ForgeKind::Plain => None,
-            k => Some(GitHub::for_host(
-                token.clone(),
-                &api_base(repo, k, cfg.monitor.github_api_base.as_deref()),
-                match k {
-                    ForgeKind::GitHub => AuthStyle::Bearer,
-                    ForgeKind::Gitea => AuthStyle::Token,
-                    _ => AuthStyle::PrivateToken,
-                },
-                std::slice::from_ref(&base),
-            )?),
+            k => Some(
+                GitHub::for_host(
+                    token.clone(),
+                    &api_base(repo, k, cfg.monitor.github_api_base.as_deref()),
+                    match k {
+                        ForgeKind::GitHub => AuthStyle::Bearer,
+                        ForgeKind::Gitea => AuthStyle::Token,
+                        _ => AuthStyle::PrivateToken,
+                    },
+                    std::slice::from_ref(&base),
+                )?
+                .with_parallel(cfg.backup.parallel()),
+            ),
         };
         Ok(Remote {
             repo: repo.clone(),

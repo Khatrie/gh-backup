@@ -358,6 +358,15 @@ impl Form {
                 });
                 hint(ui, "Avoids false alarms from short hiccups on the host. 0 alerts straight away.");
                 ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Downloads at the same time");
+                    ui.add(egui::DragValue::new(&mut self.s.parallel_downloads).range(1..=32));
+                });
+                hint(
+                    ui,
+                    "How many requests go to a host at once while backing up (pull requests and list pages). \
+                     Higher is faster; lower it if a small self-hosted server struggles. Default 8.",
+                );
                 ui.checkbox(&mut self.s.auto_run, "Turn on \"Back up automatically\" when the app opens");
                 ui.checkbox(&mut self.s.check_on_start, "Check every repo's status when the app opens");
                 ui.add_space(10.0);
