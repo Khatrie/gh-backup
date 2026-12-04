@@ -49,6 +49,11 @@ impl RepoRef {
         format!("https://github.com/{}/{}.git", self.owner, self.name)
     }
 
+    /// Case-insensitive identity (GitHub names are case-insensitive).
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.owner, self.name).to_lowercase()
+    }
+
     /// Folder name used for this repo inside the backup directory.
     pub fn dir_name(&self) -> String {
         format!("{}__{}", self.owner, self.name)

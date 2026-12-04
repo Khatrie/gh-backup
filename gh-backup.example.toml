@@ -16,6 +16,7 @@ url = "https://github.com/owner/repo"
 
 [[repos]]
 url = "https://github.com/owner/another-repo"
+frozen = true   # still checked, but its backup is kept as it is (never updated)
 
 [discord]
 # Bot token and channel for "repo went down" alerts. Prefer the env vars

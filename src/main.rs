@@ -4,7 +4,8 @@ use gh_backup::config::{self, Config};
 use gh_backup::discord::DiscordNotifier;
 use gh_backup::github::GitHub;
 use gh_backup::repo_ref::RepoRef;
-use gh_backup::{backup, monitor, restore};
+use gh_backup::runner::{self, Event};
+use gh_backup::{backup, restore};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -145,78 +146,28 @@ async fn real_main() -> Result<ExitCode> {
     }
 }
 
-/// One monitoring + backup pass over the config's repos. Returns false if any
-/// repo failed to back up.
+/// One monitoring + backup pass over the config's repos, printing progress.
+/// Returns false if any repo failed to back up.
 async fn run_pass(cfg: &Config, gh: &GitHub, backup_dir: &Path) -> Result<bool> {
     if cfg.repos.is_empty() {
         bail!("no [[repos]] in the config file; see gh-backup.example.toml");
     }
-    let mut repos = Vec::new();
-    let mut failed = 0;
-    for entry in &cfg.repos {
-        match RepoRef::parse(&entry.url) {
-            Ok(r) => repos.push(r),
-            Err(e) => {
-                eprintln!("skipping {}: {e}", entry.url);
-                failed += 1;
-            }
-        }
-    }
-
-    // Check reachability first; alert on changes; skip repos that are down so
-    // their last good backup is kept.
-    let watched: Vec<monitor::RepoRef> = repos
-        .iter()
-        .map(|r| {
-            let mut m = monitor::RepoRef::new(&r.owner, &r.name);
-            let p = backup_dir.join(r.dir_name());
-            if p.join("manifest.json").exists() {
-                m.backup_path = Some(p);
-            }
-            m
-        })
-        .collect();
-    let notifier = match cfg.discord.resolve() {
-        Some(dc) => Some(DiscordNotifier::new(&dc)?),
-        None => None,
-    };
-    std::fs::create_dir_all(backup_dir)?;
-    let checks = monitor::run_check(
-        &cfg.monitor,
-        gh.token(),
-        notifier.as_ref(),
-        &watched,
-        &backup_dir.join("monitor-state.json"),
-    )
-    .await?;
-
-    let mut done = 0;
-    for (repo, check) in repos.iter().zip(&checks) {
-        if !check.status.is_up() {
-            let why = match &check.status {
-                monitor::RepoStatus::Unknown { reason } => format!("could not check it ({reason})"),
-                other => format!("{other:?}"),
-            };
-            println!("[{repo}] skipped, last backup kept: {why}");
-            if check.status.is_down() {
-                continue; // down is reported by the monitor, not a backup failure
-            }
-            failed += 1;
-            continue;
-        }
-        if backup_one(gh, repo, backup_dir).await {
-            done += 1;
-        } else {
-            failed += 1;
-        }
-    }
-    println!("{done} of {} repositories backed up", cfg.repos.len());
-    Ok(failed == 0)
+    let r = runner::run_pass(cfg, gh, backup_dir, &mut print_event).await?;
+    println!("{} of {} repositories backed up", r.backed_up, r.total);
+    Ok(r.failed == 0)
 }
 
 async fn backup_one(gh: &GitHub, repo: &RepoRef, dir: &Path) -> bool {
-    match backup::backup_repo(gh, repo, dir).await {
-        Ok(s) => {
+    runner::backup_one(gh, repo, dir, &mut print_event).await
+}
+
+fn print_event(e: Event) {
+    match e {
+        Event::BadUrl { url, error } => eprintln!("skipping {url}: {error}"),
+        Event::Checked { .. } | Event::BackupStarted { .. } => {}
+        Event::Skipped { repo, why } => println!("[{repo}] skipped, last backup kept: {why}"),
+        Event::Frozen { repo } => println!("[{repo}] frozen, last backup kept"),
+        Event::BackupDone { repo, summary: s } => {
             println!(
                 "[{repo}] done: {} branches, {} tags, {} pull requests, {} releases ({} files) -> {}",
                 s.branches,
@@ -229,12 +180,8 @@ async fn backup_one(gh: &GitHub, repo: &RepoRef, dir: &Path) -> bool {
             for w in &s.warnings {
                 println!("[{repo}] note: {w}");
             }
-            true
         }
-        Err(e) => {
-            eprintln!("[{repo}] error: {e:#}");
-            false
-        }
+        Event::BackupFailed { repo, error } => eprintln!("[{repo}] error: {error}"),
     }
 }
 
