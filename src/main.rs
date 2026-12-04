@@ -42,7 +42,7 @@ enum Command {
     Daemon,
     /// Push a backup to a new, empty repository
     Restore {
-        /// The backup folder (contains repo.bundle and manifest.json)
+        /// The backup folder (contains repo.git and manifest.json)
         backup: PathBuf,
         /// Where to push: a link to a new repo on any host, owner/repo (GitHub), or a local path
         #[arg(long)]
@@ -59,6 +59,14 @@ enum Command {
     },
     /// Show the backups in the backup folder
     List,
+    /// Write a backup's git history as one .bundle file (to copy or send somewhere)
+    Export {
+        /// The backup folder
+        backup: PathBuf,
+        /// File to write (default: <backup folder>.bundle next to it)
+        #[arg(long = "file")]
+        file: Option<PathBuf>,
+    },
     /// Post a test message to the Discord channel from the config
     DiscordTest,
 }
@@ -131,6 +139,16 @@ async fn real_main() -> Result<ExitCode> {
             restore::restore(&cfg, &backup, &to, &opts).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Export { backup: b, file } => {
+            let out = file.unwrap_or_else(|| default_export_path(&b));
+            let written = backup::export_bundle(&b, &out, "").await?;
+            println!("Wrote {}", written.display());
+            println!(
+                "Restore from it with: git clone --mirror \"{}\" restored.git",
+                written.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::List => {
             list_backups(&backup_dir);
             Ok(ExitCode::SUCCESS)
@@ -191,6 +209,17 @@ fn print_event(e: Event) {
         }
         Event::BackupFailed { repo, error } => eprintln!("[{repo}] error: {error}"),
     }
+}
+
+/// `<parent>/<folder name>.bundle`
+fn default_export_path(b: &Path) -> PathBuf {
+    let name = b
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "backup".into());
+    b.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{name}.bundle"))
 }
 
 fn list_backups(backup_dir: &Path) {

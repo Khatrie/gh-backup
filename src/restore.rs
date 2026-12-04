@@ -1,6 +1,6 @@
 //! Pushes a backup to a new remote and optionally recreates open pull requests.
 
-use crate::backup::{BUNDLE, read_manifest};
+use crate::backup::{BUNDLE, HISTORY, read_manifest};
 use crate::config::Config;
 use crate::forge::{ForgeKind, Remote};
 use crate::git;
@@ -22,10 +22,12 @@ pub async fn restore(
     opts: &RestoreOptions,
 ) -> Result<()> {
     let manifest = read_manifest(backup_dir)?;
+    // New backups hold the history as a git folder; older ones as repo.bundle.
+    let git_dir = backup_dir.join(HISTORY);
     let bundle = backup_dir.join(BUNDLE);
-    if !bundle.exists() {
+    if !git_dir.is_dir() && !bundle.exists() {
         bail!(
-            "{} has no repo.bundle (the source repository was empty)",
+            "{} has no git history (the source repository was empty)",
             backup_dir.display()
         );
     }
@@ -58,17 +60,27 @@ pub async fn restore(
         bail!("--recreate-prs only works when the destination is on GitHub, Gitea or Forgejo");
     }
 
-    let work = tempdir(backup_dir)?;
-    let work_s = work.to_string_lossy().to_string();
-    let bundle_s = bundle.to_string_lossy().to_string();
-    crate::say!("Unpacking {}", bundle.display());
+    // Push straight from the git folder; an old bundle is unpacked first.
+    let temp = (!git_dir.is_dir())
+        .then(|| tempdir(backup_dir))
+        .transpose()?;
+    let work = temp.clone().unwrap_or_else(|| git_dir.clone());
     let res = async {
-        git::run(
-            &["clone", "--mirror", "--quiet", &bundle_s, &work_s],
-            None,
-            None,
-        )
-        .await?;
+        if let Some(t) = &temp {
+            crate::say!("Unpacking {}", bundle.display());
+            git::run(
+                &[
+                    "clone",
+                    "--mirror",
+                    "--quiet",
+                    &bundle.to_string_lossy(),
+                    &t.to_string_lossy(),
+                ],
+                None,
+                None,
+            )
+            .await?;
+        }
         crate::say!("Pushing branches and tags to {push_url}");
         git::run(
             &[
@@ -100,7 +112,9 @@ pub async fn restore(
         anyhow::Ok(())
     }
     .await;
-    let _ = std::fs::remove_dir_all(&work);
+    if let Some(t) = &temp {
+        let _ = std::fs::remove_dir_all(t);
+    }
     res?;
 
     let Some(remote) = remote else {

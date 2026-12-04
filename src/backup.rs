@@ -13,7 +13,10 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+/// Backups made before December 2026 hold the history as this single file.
 pub const BUNDLE: &str = "repo.bundle";
+/// The history: a bare git repository (all branches, tags and PR heads).
+pub const HISTORY: &str = "repo.git";
 
 pub struct Summary {
     pub path: PathBuf,
@@ -124,14 +127,14 @@ async fn build_backup(
     let info = RepoInfo::from_meta(remote.kind, meta);
     write_json(&dir.join("repo.json"), meta).await?;
 
-    // Git history: a mirror (started from the previous bundle when there is
-    // one, so only new commits are downloaded), packed into one bundle file.
-    let mirror = dir.join("mirror.git");
+    // Git history: a bare git folder. With a previous backup it starts as a
+    // hard-linked copy of the old one (instant, no extra disk space) and only
+    // new commits are fetched; nothing is unpacked or repacked.
+    let mirror = dir.join(HISTORY);
     let steps = steps_for(remote);
     let key = repo.key();
     report(&key, 2, steps, "Connecting", None, String::new());
     fetch_history(remote, previous, &mirror, steps).await?;
-    report(&key, 2, steps, "Packing history", None, String::new());
 
     // Read the ref names from the files rather than with `git for-each-ref`:
     // one git process less, and that one failed without a message on Windows.
@@ -141,68 +144,12 @@ async fn build_backup(
         .filter(|r| r.starts_with("refs/heads/"))
         .count();
     let tags = refs.lines().filter(|r| r.starts_with("refs/tags/")).count();
-    let pr_heads = refs
-        .lines()
-        .filter(|r| r.starts_with("refs/pull/") && r.ends_with("/head"))
-        .count();
-    let mr_heads = refs
-        .lines()
-        .filter(|r| r.starts_with("refs/merge-requests/") && r.ends_with("/head"))
-        .count();
-
-    let bundle = dir.join(BUNDLE);
-    let bundle_s = bundle.to_string_lossy().to_string();
-    if branches + tags + pr_heads + mr_heads == 0 {
-        warnings.push("repository has no commits; no bundle written".into());
-    } else {
-        crate::say!(
-            "[{repo}] writing git bundle ({branches} branches, {tags} tags, {} PR heads)",
-            pr_heads + mr_heads
-        );
-        // Branches, tags, and each PR's head commit (GitHub and Gitea keep them
-        // under refs/pull/N/head, GitLab under refs/merge-requests/N/head), so
-        // even PRs from deleted forks/branches stay restorable. The generated
-        // merge refs are skipped.
-        let mut args = vec![
-            "bundle",
-            "create",
-            "--progress",
-            &bundle_s,
-            "--branches",
-            "--tags",
-        ];
-        if pr_heads > 0 {
-            args.push("--glob=refs/pull/*/head");
-        }
-        if mr_heads > 0 {
-            args.push("--glob=refs/merge-requests/*/head");
-        }
-        git::run_with_progress(&args, Some(&mirror), None, &mut |line| {
-            if let Some((_, frac, detail)) = crate::log::parse_git_progress(line) {
-                report(&key, 2, steps, "Packing history", Some(frac), detail);
-            }
-        })
-        .await
-        .context("git bundle create failed")?;
-        report(
-            &key,
-            2,
-            steps,
-            "Checking the new backup file",
-            None,
-            String::new(),
-        );
-        git::run(
-            &["bundle", "verify", "--quiet", &bundle_s],
-            Some(&mirror),
-            None,
-        )
-        .await
-        .context("the new bundle failed verification")?;
+    if refs.lines().next().is_none() {
+        warnings.push("repository has no commits yet".into());
     }
-    // Pull requests and releases (not for plain git hosts). The mirror is
-    // kept until then: PR commit lists and diffs the server fails to send are
-    // rebuilt from it.
+
+    // Pull requests and releases (not for plain git hosts). PR commit lists
+    // and diffs the server fails to send are rebuilt from the history.
     let pulls_dir = dir.join("pulls");
     tokio::fs::create_dir_all(&pulls_dir).await?;
     let (pull_count, rel) = match &remote.api {
@@ -239,11 +186,11 @@ async fn build_backup(
             )
         }
     };
-    tokio::fs::remove_dir_all(&mirror).await?;
     warnings.sort();
 
     let manifest = json!({
-        "format": "gh-backup/1",
+        "format": "gh-backup/2",
+        "history": HISTORY,
         "tool_version": env!("CARGO_PKG_VERSION"),
         "source": repo.web_url(),
         "host": repo.host,
@@ -288,9 +235,19 @@ async fn build_backup(
     })
 }
 
-/// Fills `mirror` with the repo's history. With a previous backup, its
-/// bundle is unpacked first and only what's new is fetched; otherwise (or if
-/// that fails) the whole history is cloned.
+/// The refs a backup keeps: branches, tags, and each PR's head commit (GitHub
+/// and Gitea keep them under refs/pull/N/head, GitLab under
+/// refs/merge-requests/N/head), so even PRs from deleted forks stay
+/// restorable. Generated merge refs are left out.
+const REFSPECS: [&str; 4] = [
+    "+refs/heads/*:refs/heads/*",
+    "+refs/tags/*:refs/tags/*",
+    "+refs/pull/*/head:refs/pull/*/head",
+    "+refs/merge-requests/*/head:refs/merge-requests/*/head",
+];
+
+/// Fills the bare repo `mirror` with the repo's history, downloading only
+/// what the previous backup doesn't have.
 async fn fetch_history(
     remote: &Remote,
     previous: Option<&Path>,
@@ -301,24 +258,31 @@ async fn fetch_history(
     let key = repo.key();
     let mirror_s = mirror.to_string_lossy().to_string();
     let url = repo.clone_url();
-    let mut on_progress = |line: &str| {
-        if let Some((phase, frac, detail)) = crate::log::parse_git_progress(line) {
-            report(&key, 2, steps, &phase, Some(frac), detail);
-        }
-    };
 
-    if let Some(prev_bundle) = previous.map(|p| p.join(BUNDLE)).filter(|b| b.exists()) {
-        crate::say!("[{repo}] starting from the previous backup, fetching only what's new");
-        report(
-            &key,
-            2,
-            steps,
-            "Unpacking the previous backup",
-            None,
-            String::new(),
-        );
-        let seeded = async {
-            git::run_with_progress(
+    // Start from the previous backup when there is one.
+    let mut seeded = false;
+    if let Some(prev) = previous {
+        let prev_git = prev.join(HISTORY);
+        let prev_bundle = prev.join(BUNDLE);
+        if prev_git.is_dir() {
+            report(
+                &key,
+                2,
+                steps,
+                "Reusing the previous backup",
+                None,
+                String::new(),
+            );
+            let (src, dst) = (prev_git.clone(), mirror.to_path_buf());
+            seeded = tokio::task::spawn_blocking(move || {
+                crate::incremental::link_or_copy_dir(&src, &dst)
+            })
+            .await?
+            .is_ok();
+        } else if prev_bundle.exists() {
+            // One-time move from the old single-file format.
+            crate::say!("[{repo}] converting the previous backup from repo.bundle to a git folder");
+            seeded = git::run_with_progress(
                 &[
                     "clone",
                     "--mirror",
@@ -334,53 +298,98 @@ async fn fetch_history(
                             &key,
                             2,
                             steps,
-                            "Unpacking the previous backup",
+                            "Converting the previous backup",
                             Some(frac),
                             String::new(),
                         );
                     }
                 },
             )
-            .await?;
-            git::run_with_progress(
-                &[
-                    "fetch",
-                    "--prune",
-                    "--progress",
-                    &url,
-                    "+refs/heads/*:refs/heads/*",
-                    "+refs/tags/*:refs/tags/*",
-                    "+refs/pull/*/head:refs/pull/*/head",
-                    "+refs/merge-requests/*/head:refs/merge-requests/*/head",
-                ],
-                Some(mirror),
-                remote.git_auth.as_ref(),
-                &mut on_progress,
-            )
             .await
-        }
-        .await;
-        match seeded {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                crate::warn_line!(
-                    "[{repo}] couldn't update from the previous backup ({e:#}); downloading the full history"
-                );
-                let _ = tokio::fs::remove_dir_all(mirror).await;
+            .is_ok();
+            if seeded {
+                // A clone from a bundle names its branches as remote branches
+                // of "origin"; the fetch below puts everything in place.
+                let _ = git::run(&["remote", "remove", "origin"], Some(mirror), None).await;
             }
         }
+        if !seeded {
+            let _ = tokio::fs::remove_dir_all(mirror).await;
+        }
+    }
+    if seeded {
+        crate::say!("[{repo}] fetching only what's new since the last backup");
+    } else {
+        crate::say!("[{repo}] downloading full git history");
+        git::run(&["init", "--bare", "--quiet", &mirror_s], None, None).await?;
     }
 
-    crate::say!("[{repo}] cloning full git history");
+    let mut args = vec!["fetch", "--prune", "--progress", "--no-tags", &url];
+    args.extend(REFSPECS);
+    git::run_with_progress(&args, Some(mirror), remote.git_auth.as_ref(), &mut |line| {
+        if let Some((phase, frac, detail)) = crate::log::parse_git_progress(line) {
+            report(&key, 2, steps, &phase, Some(frac), detail);
+        }
+    })
+    .await
+    .context("git fetch failed")?;
+    report(
+        &key,
+        2,
+        steps,
+        "Downloading history",
+        Some(1.0),
+        String::new(),
+    );
+    // Keeps the folder tidy over many updates (only acts when needed).
+    let _ = git::run(&["gc", "--auto", "--quiet"], Some(mirror), None).await;
+    Ok(())
+}
+
+/// Writes the history of a backup as one `.bundle` file (for sharing or
+/// moving). Works for both backup formats. Returns the file written.
+pub async fn export_bundle(backup_dir: &Path, out: &Path, progress_key: &str) -> Result<PathBuf> {
+    let git_dir = backup_dir.join(HISTORY);
+    let old = backup_dir.join(BUNDLE);
+    if !git_dir.is_dir() {
+        if old.exists() {
+            tokio::fs::copy(&old, out).await?;
+            return Ok(out.to_path_buf());
+        }
+        bail!("{} has no git history to export", backup_dir.display());
+    }
+    if let Some(d) = out.parent() {
+        tokio::fs::create_dir_all(d).await?;
+    }
+    let out_s = out.to_string_lossy().to_string();
     git::run_with_progress(
-        &["clone", "--mirror", "--progress", &url, &mirror_s],
+        &["bundle", "create", "--progress", &out_s, "--all"],
+        Some(&git_dir),
         None,
-        remote.git_auth.as_ref(),
-        &mut on_progress,
+        &mut |line| {
+            if let Some((_, frac, _)) = crate::log::parse_git_progress(line) {
+                crate::log::progress(crate::log::Progress {
+                    key: progress_key.to_string(),
+                    step: 1,
+                    steps: 1,
+                    phase: "Writing the bundle".into(),
+                    fraction: Some(frac),
+                    detail: String::new(),
+                });
+            }
+        },
     )
     .await
-    .context("git clone failed")?;
-    Ok(())
+    .context("git bundle create failed")?;
+    git::run(
+        &["bundle", "verify", "--quiet", &out_s],
+        Some(&git_dir),
+        None,
+    )
+    .await
+    .context("the bundle failed verification")?;
+    crate::log::progress_clear(progress_key);
+    Ok(out.to_path_buf())
 }
 
 /// "HTTP 500 Internal Server Error" for a server error, else the error text.
@@ -1018,7 +1027,7 @@ This folder is a complete backup of {source} ({host}). {prs}
 
 | File | What it holds |
 |---|---|
-| `repo.bundle` | Every branch, every tag and the head commit of every pull request, with full history. |
+| `repo.git/` | The git history: every branch, every tag and the head commit of every pull request. A normal (bare) git repository. |
 | `repo.json` | Repository settings and description as the server reported them. |
 | `pulls/index.json` | One line per pull request (merge request on GitLab). |
 | `pulls/<number>/` | `pull.json` (details; `merge_request.json` on GitLab), comments, reviews, `commits.json`, `diff.patch`, and `conversation.md` (readable view). |
@@ -1045,8 +1054,7 @@ conversation. Put a token that can write to the new repo in the config
 ## Restore with plain git (no gh-backup needed)
 
 ```
-git clone --mirror repo.bundle restored.git
-cd restored.git
+cd repo.git
 git push https://HOST/NEW_OWNER/NEW_REPO.git 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
 # optional: pull request code as branches pr/<number>
 git push https://HOST/NEW_OWNER/NEW_REPO.git 'refs/pull/*/head:refs/heads/pr/*'
@@ -1055,8 +1063,11 @@ git push https://HOST/NEW_OWNER/NEW_REPO.git 'refs/pull/*/head:refs/heads/pr/*'
 
 Do not use `git push --mirror`: most hosts reject the pull request refs.
 
-To get a normal working copy instead: `git clone repo.bundle my-checkout`
+To get a normal working copy instead: `git clone repo.git my-checkout`
 (checks out `{default_branch}`).
+
+To have the history as one file (to copy or send somewhere):
+`gh-backup export "<this folder>"`, or "Export as one file" in the desktop app.
 "#
     )
 }
@@ -1100,7 +1111,7 @@ pub fn read_manifest(dir: &Path) -> Result<Value> {
         )
     })?;
     let v: Value = serde_json::from_str(&text)?;
-    if v["format"] != "gh-backup/1" {
+    if v["format"] != "gh-backup/1" && v["format"] != "gh-backup/2" {
         bail!("unknown backup format in {}", p.display());
     }
     Ok(v)

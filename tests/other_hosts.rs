@@ -248,18 +248,60 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
     );
     assert_eq!(seen.last(), Some(&None), "bar cleared at the end");
 
-    // The bundle holds the PR head too.
-    let heads = Command::new("git")
-        .args([
-            "bundle",
-            "list-heads",
-            dir.join("repo.bundle").to_str().unwrap(),
-        ])
-        .output()
+    // The history folder holds the PR head too, and nothing else extra.
+    let heads = gh_backup::git::list_refs(&dir.join("repo.git")).unwrap();
+    assert_eq!(
+        heads,
+        ["refs/heads/main", "refs/pull/1/head", "refs/tags/v1.0"],
+        "{heads:?}"
+    );
+    assert!(!dir.join("repo.bundle").exists());
+
+    // Export as one file, then clone from it.
+    let file = tmp.path().join("export.bundle");
+    gh_backup::backup::export_bundle(&dir, &file, "")
+        .await
         .unwrap();
-    let heads = String::from_utf8_lossy(&heads.stdout);
-    assert!(heads.contains("refs/pull/1/head"), "{heads}");
-    assert!(heads.contains("refs/tags/v1.0"), "{heads}");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            "export.bundle",
+            "from-export.git",
+        ],
+    );
+    let exported = gh_backup::git::list_refs(&tmp.path().join("from-export.git")).unwrap();
+    assert!(
+        exported.contains(&"refs/pull/1/head".to_string()),
+        "{exported:?}"
+    );
+
+    // Restore pushes straight from the folder to a new (local, empty) repo.
+    git(tmp.path(), &["init", "-q", "--bare", "restored.git"]);
+    let target = tmp.path().join("restored.git");
+    gh_backup::restore::restore(
+        &cfg,
+        &dir,
+        target.to_str().unwrap(),
+        &gh_backup::restore::RestoreOptions {
+            pr_branches: true,
+            recreate_prs: false,
+            releases: false,
+        },
+    )
+    .await
+    .unwrap();
+    let restored = gh_backup::git::list_refs(&target).unwrap();
+    assert!(
+        restored.contains(&"refs/heads/pr/1".to_string()),
+        "{restored:?}"
+    );
+    assert!(
+        restored.contains(&"refs/tags/v1.0".to_string()),
+        "{restored:?}"
+    );
 
     // Second run, nothing changed: nothing is downloaded.
     let count =
@@ -319,18 +361,11 @@ async fn backs_up_a_forgejo_repo_with_prs_and_releases() {
         std::fs::read(dir.join("releases/v1.0/assets/Setup.exe")).unwrap(),
         b"MZ-binary"
     );
-    let heads = Command::new("git")
-        .args([
-            "bundle",
-            "list-heads",
-            dir.join("repo.bundle").to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    let heads = String::from_utf8_lossy(&heads.stdout);
-    assert!(
-        heads.contains("refs/pull/1/head") && heads.contains("refs/heads/main"),
-        "{heads}"
+    let heads = gh_backup::git::list_refs(&dir.join("repo.git")).unwrap();
+    assert_eq!(
+        heads,
+        ["refs/heads/main", "refs/pull/1/head", "refs/tags/v1.0"],
+        "{heads:?}"
     );
 }
 
@@ -361,6 +396,26 @@ async fn plain_git_host_backs_up_history_only() {
     assert_eq!(m["forge"], "git");
     assert_eq!(m["branches"], 1);
     assert_eq!(m["pull_requests"], 0);
+
+    // A backup in the old format (repo.bundle) is converted on its next run.
+    let dir = out.join(repo.dir_name());
+    git(
+        &dir.join("repo.git"),
+        &["bundle", "create", "-q", "../repo.bundle", "--all"],
+    );
+    std::fs::remove_dir_all(dir.join("repo.git")).unwrap();
+    let mut old = m.clone();
+    old["format"] = json!("gh-backup/1");
+    old.as_object_mut().unwrap().remove("fingerprint");
+    std::fs::write(dir.join("manifest.json"), old.to_string()).unwrap();
+    assert!(runner::backup_one(&cfg, &repo, &out, &mut |_| {}).await);
+    assert!(!dir.join("repo.bundle").exists());
+    let refs = gh_backup::git::list_refs(&dir.join("repo.git")).unwrap();
+    assert_eq!(
+        refs,
+        ["refs/heads/main", "refs/pull/1/head", "refs/tags/v1.0"],
+        "{refs:?}"
+    );
 }
 
 #[tokio::test]

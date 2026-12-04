@@ -819,6 +819,10 @@ impl App {
             }
             Action::Check(r) => self.check_one(r),
             Action::Backup(r) => self.backup_one(r),
+            Action::Export(r) => {
+                self.mark_queued(&r);
+                self.send(JobKind::Export(r));
+            }
             Action::Freeze(r, f) => self.set_frozen(&r, f),
             Action::Open(p) => {
                 if let Err(e) = model::open_path(&p) {
@@ -1004,6 +1008,19 @@ impl App {
                 }
                 if ui
                     .add_enabled(
+                        idle && row.backup.is_some(),
+                        egui::Button::new("📦 Export as one file"),
+                    )
+                    .on_hover_text(
+                        "Writes the git history as a single .bundle file in the exports folder, \
+                         to copy or send somewhere. Restore it with: git clone --mirror <file>",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::Export(row.repo.clone()));
+                }
+                if ui
+                    .add_enabled(
                         idle,
                         egui::Button::new(RichText::new("🗑 Remove").color(RED)),
                     )
@@ -1132,6 +1149,7 @@ enum Action {
     Freeze(RepoRef, bool),
     Open(PathBuf),
     AskRemove(RepoRef),
+    Export(RepoRef),
 }
 
 fn status_cell(

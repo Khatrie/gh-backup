@@ -5,8 +5,11 @@ original disappears. Works with **GitHub**, **GitLab**, **Gitea** and **Forgejo*
 (including Codeberg and self-hosted servers), and with **any other git server**
 (history only). Each backup holds:
 
-- **The full git history** in a single `repo.bundle` file: every branch, every
-  tag, and the code of every pull request (even ones whose branch or fork was deleted).
+- **The full git history** in a `repo.git` folder (a normal bare git repository):
+  every branch, every tag, and the code of every pull request (even ones whose
+  branch or fork was deleted). Updates only fetch new commits. Need it as one
+  file? `gh-backup export <backup folder>` or "Export as one file" in the app
+  writes a `.bundle`.
 - **Every pull request** (open, closed and merged): details, comments, reviews,
   inline review comments, commit list and diff, as JSON, plus a readable
   `conversation.md` for each.
@@ -130,6 +133,7 @@ Other commands:
 
 ```
 gh-backup list                 # what's backed up and when
+gh-backup export <backup folder> [--file out.bundle]   # history as one file
 gh-backup discord-test         # check the Discord bot can post
 gh-backup restore <backup folder> --to https://HOST/NEW_OWNER/NEW_REPO [--pr-branches] [--recreate-prs]
 ```
@@ -140,7 +144,8 @@ gh-backup restore <backup folder> --to https://HOST/NEW_OWNER/NEW_REPO [--pr-bra
 backups/
   owner__repo/             a GitHub repo
   host__owner__repo/       a repo on any other host, e.g. git.example.com__owner__repo
-    repo.bundle            all branches, tags, and refs/pull/<n>/head (refs/merge-requests/<n>/head on GitLab)
+    repo.git/              bare git repo: all branches, tags, and refs/pull/<n>/head (refs/merge-requests/<n>/head on GitLab)
+                           (backups made before this change have repo.bundle; converted on their next update)
     repo.json              repository details from the host's API
     manifest.json          when, what, and any notes from the run
     RESTORE.md             restore steps (also works without gh-backup)
@@ -183,8 +188,7 @@ the backup keeps them as files and `conversation.md` you can read or publish.
 Without gh-backup, plain git works too (see `RESTORE.md` in each backup):
 
 ```
-git clone --mirror repo.bundle restored.git
-cd restored.git
+cd repo.git
 git push <new-url> "refs/heads/*:refs/heads/*" "refs/tags/*:refs/tags/*"
 ```
 

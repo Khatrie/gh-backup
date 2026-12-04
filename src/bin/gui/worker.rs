@@ -16,6 +16,8 @@ pub enum JobKind {
     Check(Vec<RepoRef>),
     /// Back up one repo now (even without checking first).
     Backup(RepoRef),
+    /// Write a repo's backed-up history as one .bundle file in `<backup folder>/exports`.
+    Export(RepoRef),
     /// Check everything, then back up every repo that is up and not frozen.
     RunAll,
 }
@@ -208,6 +210,29 @@ async fn run_job(job: Job, send: &(dyn Fn(Msg) + Sync)) {
         }
         JobKind::Backup(repo) => {
             runner::backup_one(&job.cfg, &repo, dir, &mut on_event).await;
+        }
+        JobKind::Export(repo) => {
+            let key = repo.key();
+            send(Msg::Busy(key.clone(), Some("Exporting…")));
+            let out = dir.join("exports").join(format!(
+                "{}-{}.bundle",
+                repo.dir_name(),
+                chrono::Local::now().format("%Y-%m-%d")
+            ));
+            match gh_backup::backup::export_bundle(&dir.join(repo.dir_name()), &out, &key).await {
+                Ok(p) => {
+                    send(Msg::Log(
+                        Level::Good,
+                        format!("Exported {repo} as one file: {}", p.display()),
+                    ));
+                    let _ = crate::model::open_path(p.parent().unwrap_or(dir));
+                }
+                Err(e) => send(Msg::Log(
+                    Level::Error,
+                    format!("Export of {repo} failed: {e:#}"),
+                )),
+            }
+            send(Msg::Busy(key, None));
         }
         JobKind::RunAll => {
             send(Msg::Log(Level::Info, "Checking all repositories…".into()));
