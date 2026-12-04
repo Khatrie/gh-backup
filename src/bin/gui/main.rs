@@ -7,6 +7,7 @@
 // No console window behind the app on Windows, in debug builds too.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod logfile;
 mod model;
 mod settings;
 mod worker;
@@ -30,6 +31,7 @@ fn main() -> eframe::Result {
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
 
+    logfile::init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("gh-backup")
@@ -37,11 +39,16 @@ fn main() -> eframe::Result {
             .with_min_inner_size([760.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let res = eframe::run_native(
         "gh-backup",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, cfg_arg)))),
-    )
+    );
+    match &res {
+        Ok(()) => logfile::write("==== closed normally ===="),
+        Err(e) => logfile::write(&format!("==== stopped with an error: {e} ====")),
+    }
+    res
 }
 
 struct LogLine {
@@ -119,6 +126,13 @@ impl App {
     }
 
     fn push_log(&mut self, level: Level, text: String) {
+        let tag = match level {
+            Level::Info => "info ",
+            Level::Good => "ok   ",
+            Level::Warn => "WARN ",
+            Level::Error => "ERROR",
+        };
+        logfile::write(&format!("{tag} {text}"));
         self.log.push(LogLine {
             at: chrono::Local::now(),
             level,
@@ -975,6 +989,18 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("Clear").clicked() {
                     self.log.clear();
+                }
+                if let Some(p) = logfile::path()
+                    && ui
+                        .small_button("Log file")
+                        .on_hover_text(format!(
+                            "Open {}: everything shown here, kept across runs, plus details of any crash",
+                            p.display()
+                        ))
+                        .clicked()
+                    && let Err(e) = model::open_path(&p)
+                {
+                    self.error(format!("Couldn't open the log file: {e}"));
                 }
             });
         });

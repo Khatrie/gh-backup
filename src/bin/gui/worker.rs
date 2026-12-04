@@ -167,7 +167,18 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
                 ctx.request_repaint();
             };
             while let Ok(job) = job_rx.recv() {
-                rt.block_on(run_job(job, &send));
+                // A bug in one job must not kill the worker (the app would then
+                // never finish another job). The crash itself is in the log file.
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rt.block_on(run_job(job, &send))
+                }));
+                if res.is_err() {
+                    send(Msg::Log(
+                        Level::Error,
+                        "Internal error: the job stopped unexpectedly. Details are in gh-backup-gui.log (Log file button)."
+                            .into(),
+                    ));
+                }
                 send(Msg::Finished);
             }
         })
