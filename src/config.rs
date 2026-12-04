@@ -17,6 +17,27 @@ pub struct Config {
     pub discord: crate::discord::DiscordConfig,
     #[serde(default)]
     pub monitor: crate::monitor::MonitorConfig,
+    #[serde(default)]
+    pub gui: GuiConfig,
+}
+
+/// `[gui]`: desktop app preferences.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct GuiConfig {
+    /// Start "Back up automatically" switched on.
+    pub auto_run: bool,
+    /// Check every repo's status when the app opens.
+    pub check_on_start: bool,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            auto_run: false,
+            check_on_start: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -192,5 +213,97 @@ pub fn set_frozen(path: &Path, repo: &RepoRef, frozen: bool) -> Result<()> {
     } else {
         t.remove("frozen");
     }
+    write_doc(path, &doc)
+}
+
+/// The settings the desktop app edits. Empty strings mean "not set".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Settings {
+    pub github_token: String,
+    pub discord_bot_token: String,
+    pub discord_channel_id: String,
+    pub discord_mention: String,
+    pub interval_secs: u64,
+    pub recheck_delay_secs: u64,
+    /// Empty: the default `backups` folder next to the program.
+    pub backup_dir: String,
+    pub auto_run: bool,
+    pub check_on_start: bool,
+}
+
+impl Settings {
+    /// What the config file currently says (environment variables not applied).
+    pub fn from_config(cfg: &Config) -> Self {
+        let s = |v: &Option<String>| v.clone().unwrap_or_default();
+        Settings {
+            github_token: s(&cfg.github.token),
+            discord_bot_token: s(&cfg.discord.bot_token),
+            discord_channel_id: s(&cfg.discord.channel_id),
+            discord_mention: s(&cfg.discord.mention),
+            interval_secs: cfg.monitor.interval_secs,
+            recheck_delay_secs: cfg.monitor.recheck_delay_secs,
+            backup_dir: cfg
+                .backup_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            auto_run: cfg.gui.auto_run,
+            check_on_start: cfg.gui.check_on_start,
+        }
+    }
+}
+
+/// Writes the settings into the config file (creating it if needed), keeping
+/// everything else in it. Empty values are removed from the file.
+pub fn save_settings(path: &Path, s: &Settings) -> Result<()> {
+    let mut doc = read_doc(path)?;
+    fn set(doc: &mut toml_edit::DocumentMut, table: &str, key: &str, value: &str) -> Result<()> {
+        let value = value.trim();
+        if value.is_empty() && !doc.contains_key(table) {
+            return Ok(());
+        }
+        let t = doc
+            .entry(table)
+            .or_insert_with(toml_edit::table)
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("`{table}` in the config must be a [{table}] table"))?;
+        if value.is_empty() {
+            t.remove(key);
+        } else {
+            t.insert(key, toml_edit::value(value));
+        }
+        Ok(())
+    }
+    set(&mut doc, "github", "token", &s.github_token)?;
+    set(&mut doc, "discord", "bot_token", &s.discord_bot_token)?;
+    set(&mut doc, "discord", "channel_id", &s.discord_channel_id)?;
+    set(&mut doc, "discord", "mention", &s.discord_mention)?;
+    let dir = s.backup_dir.trim();
+    if dir.is_empty() {
+        doc.remove("backup_dir");
+    } else {
+        // Keep it as a top-level key: put it before any [table].
+        doc.insert("backup_dir", toml_edit::value(dir));
+    }
+    let m = doc
+        .entry("monitor")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("`monitor` in the config must be a [monitor] table"))?;
+    m.insert(
+        "interval_secs",
+        toml_edit::value(s.interval_secs.max(60) as i64),
+    );
+    m.insert(
+        "recheck_delay_secs",
+        toml_edit::value(s.recheck_delay_secs as i64),
+    );
+    let g = doc
+        .entry("gui")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("`gui` in the config must be a [gui] table"))?;
+    g.insert("auto_run", toml_edit::value(s.auto_run));
+    g.insert("check_on_start", toml_edit::value(s.check_on_start));
     write_doc(path, &doc)
 }

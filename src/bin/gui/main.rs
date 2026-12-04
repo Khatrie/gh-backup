@@ -8,6 +8,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod model;
+mod settings;
 mod worker;
 
 use eframe::egui::{self, Align, Color32, Id, Layout, RichText, ScrollArea, TextEdit, Ui, Vec2};
@@ -18,7 +19,7 @@ use model::{Health, Row, Snapshot};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use worker::{Job, JobKind, Level, Msg, Worker};
+use worker::{Job, JobKind, Level, Msg, TestKind, Worker};
 
 fn main() -> eframe::Result {
     // Optional: `gh-backup-gui --config path/to/gh-backup.toml`
@@ -66,6 +67,8 @@ struct App {
     remove_files_too: bool,
     auto_run: bool,
     next_auto: Instant,
+    /// Open Settings window, if any.
+    settings: Option<settings::Form>,
 }
 
 impl App {
@@ -86,6 +89,7 @@ impl App {
             remove_files_too: false,
             auto_run: false,
             next_auto: Instant::now(),
+            settings: None,
         };
         app.info(format!(
             "Config: {}{}",
@@ -96,8 +100,11 @@ impl App {
                 " (will be created when you add a repo)"
             }
         ));
+        app.auto_run = app.snap.cfg.gui.auto_run;
         // A status check is one cheap API call per repo, so do it on open.
-        app.check_all();
+        if app.snap.cfg.gui.check_on_start && !app.auto_run {
+            app.check_all();
+        }
         app
     }
 
@@ -231,12 +238,90 @@ impl App {
                     self.busy.remove(&key);
                 }
                 Msg::Log(l, t) => self.push_log(l, t),
+                Msg::TestResult(kind, res) => {
+                    if let Some(f) = &mut self.settings {
+                        let slot = match kind {
+                            TestKind::GitHub => &mut f.github_test,
+                            TestKind::Discord => &mut f.discord_test,
+                        };
+                        *slot = settings::TestState::Done(res);
+                    }
+                }
                 Msg::Finished => {
                     self.pending_jobs = self.pending_jobs.saturating_sub(1);
                     if self.pending_jobs == 0 {
                         self.busy.clear();
                     }
                     self.reload();
+                }
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.settings = Some(settings::Form::new(config::Settings::from_config(
+            &self.snap.cfg,
+        )));
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(form) = &mut self.settings else {
+            return;
+        };
+        let env = settings::EnvOverrides::read();
+        let colors = settings::Colors {
+            good: GREEN,
+            bad: RED,
+            warn: AMBER,
+        };
+        let mut outcome = settings::Outcome::None;
+        let resp = egui::Modal::new(Id::unique("settings")).show(ctx, |ui| {
+            outcome = form.ui(ui, &env, colors);
+        });
+        // Clicking outside or Esc closes only when nothing would be lost.
+        if resp.should_close() && !form.changed() {
+            outcome = settings::Outcome::Cancel;
+        }
+        match outcome {
+            settings::Outcome::None => {}
+            settings::Outcome::Cancel => self.settings = None,
+            settings::Outcome::TestGitHub => {
+                form.github_test = settings::TestState::Running;
+                self.worker
+                    .test_github(form.s.github_token.trim().to_string());
+            }
+            settings::Outcome::TestDiscord => {
+                form.discord_test = settings::TestState::Running;
+                let dc = gh_backup::discord::DiscordConfig {
+                    bot_token: Some(form.s.discord_bot_token.trim().to_string()),
+                    channel_id: Some(form.s.discord_channel_id.trim().to_string()),
+                    mention: None,
+                    api_base: self.snap.cfg.discord.api_base.clone(),
+                };
+                self.worker.test_discord(dc);
+            }
+            settings::Outcome::OpenConfigFile => {
+                let p = self.snap.config_path.clone();
+                if !p.exists() {
+                    let _ = config::save_settings(&p, &form.s);
+                    self.reload();
+                }
+                if let Err(e) = model::open_path(&p) {
+                    self.error(format!("Couldn't open the config file: {e}"));
+                }
+            }
+            settings::Outcome::Save => {
+                let s = form.s.clone();
+                match config::save_settings(&self.snap.config_path, &s) {
+                    Ok(()) => {
+                        self.settings = None;
+                        self.reload();
+                        self.push_log(
+                            Level::Good,
+                            format!("Settings saved to {}", self.snap.config_path.display()),
+                        );
+                    }
+                    Err(e) => self.error(format!("Couldn't save settings: {e:#}")),
                 }
             }
         }
@@ -292,6 +377,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.repo_table(ui));
 
         self.remove_dialog(ui.ctx());
+        self.settings_dialog(ui.ctx());
     }
 }
 
@@ -392,16 +478,11 @@ impl App {
                     }
                 }
                 if ui
-                    .add_enabled(self.snap.config_exists, egui::Button::new("⚙ Config file"))
-                    .on_hover_text(format!(
-                        "{}\nEdit it for the GitHub token, Discord bot and check interval. \
-                         Changes show up after the next action or ⟳.",
-                        self.snap.config_path.display()
-                    ))
+                    .button("⚙ Settings")
+                    .on_hover_text("GitHub token, Discord alerts and schedule")
                     .clicked()
-                    && let Err(e) = model::open_path(&self.snap.config_path)
                 {
-                    self.error(format!("Couldn't open the config file: {e}"));
+                    self.open_settings();
                 }
                 if ui.button("⟳").on_hover_text("Reload from disk").clicked() {
                     self.reload();
@@ -427,18 +508,28 @@ impl App {
             );
         }
         if !token {
-            ui.label(RichText::new(
-                "⚠ No GitHub token set. Public repos work, but GitHub allows only 60 requests an hour \
-                 without one and private repos need it. Set GITHUB_TOKEN or [github] token in the config.",
-            ).color(AMBER));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(
+                    "⚠ No GitHub token set. Public repos work, but GitHub allows only 60 requests an hour \
+                     without one, and private repos need it.",
+                ).color(AMBER));
+                if ui.small_button("Add a token").clicked() {
+                    self.open_settings();
+                }
+            });
         }
         if !discord {
-            ui.label(
-                RichText::new(
-                    "ℹ Discord alerts are off. Add bot_token and channel_id under [discord] in the config to be told when a repo goes down.",
-                )
-                .color(muted(ui)),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(
+                        "ℹ Discord alerts are off, so you won't be told when a repo goes down.",
+                    )
+                    .color(muted(ui)),
+                );
+                if ui.small_button("Set up Discord").clicked() {
+                    self.open_settings();
+                }
+            });
         }
     }
 

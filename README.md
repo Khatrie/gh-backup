@@ -86,8 +86,12 @@ yet, adding the first repo creates one next to the program.
   `[monitor] interval_secs` while the app is open.
 - The Activity panel at the bottom shows what happened.
 
-The GitHub token, Discord bot and interval are still set in the config file
-(the **Config file** button opens it).
+- **Settings** (top right): paste your GitHub token and Discord bot token,
+  channel ID and optional ping, with buttons that open the GitHub and Discord
+  pages where you make them, add the bot to your server, and test that each
+  one works. Also the backup folder, how often to check and back up, the
+  "check again before alerting" delay, and what the app does when it opens.
+  Everything is saved to `gh-backup.toml`, so the command-line tool uses it too.
 
 ## Use
 

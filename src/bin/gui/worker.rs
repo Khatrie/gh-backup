@@ -2,6 +2,7 @@
 //! window never freezes. Talks to the window through two channels.
 
 use gh_backup::config::Config;
+use gh_backup::discord::{DiscordConfig, DiscordNotifier};
 use gh_backup::github::GitHub;
 use gh_backup::monitor::RepoCheck;
 use gh_backup::repo_ref::RepoRef;
@@ -39,16 +40,79 @@ pub enum Msg {
     Log(Level, String),
     /// Job finished: reload what's on disk.
     Finished,
+    /// Result of a "Test" button in Settings.
+    TestResult(TestKind, Result<String, String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TestKind {
+    GitHub,
+    Discord,
 }
 
 pub struct Worker {
     pub jobs: Sender<Job>,
     pub msgs: Receiver<Msg>,
+    msg_tx: Sender<Msg>,
+    ctx: eframe::egui::Context,
+}
+
+impl Worker {
+    /// Runs a settings test on its own thread so it never waits behind a long backup.
+    pub fn test_github(&self, token: String) {
+        self.spawn_test(TestKind::GitHub, async move {
+            let gh = GitHub::new(Some(token)).map_err(|e| format!("{e:#}"))?;
+            let user = gh.get_json("/user").await.map_err(|e| {
+                let e = format!("{e:#}");
+                if e.contains("401") {
+                    "GitHub rejected the token (it may be wrong, expired or revoked)".to_string()
+                } else {
+                    e
+                }
+            })?;
+            Ok(format!(
+                "Works: signed in as {}",
+                user["login"].as_str().unwrap_or("?")
+            ))
+        });
+    }
+
+    pub fn test_discord(&self, cfg: DiscordConfig) {
+        self.spawn_test(TestKind::Discord, async move {
+            let n = DiscordNotifier::new(&cfg).map_err(|e| format!("{e:#}"))?;
+            n.send_test().await.map_err(|e| format!("{e:#}"))?;
+            Ok("Works: a test message was posted in the channel".into())
+        });
+    }
+
+    fn spawn_test(
+        &self,
+        kind: TestKind,
+        fut: impl std::future::Future<Output = Result<String, String>> + Send + 'static,
+    ) {
+        let tx = self.msg_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+                .and_then(|rt| rt.block_on(fut));
+            let _ = tx.send(Msg::TestResult(kind, res));
+            ctx.request_repaint();
+        });
+    }
 }
 
 pub fn start(ctx: eframe::egui::Context) -> Worker {
     let (job_tx, job_rx) = channel::<Job>();
     let (msg_tx, msg_rx) = channel::<Msg>();
+    let worker = Worker {
+        jobs: job_tx,
+        msgs: msg_rx,
+        msg_tx: msg_tx.clone(),
+        ctx: ctx.clone(),
+    };
     std::thread::Builder::new()
         .name("gh-backup-worker".into())
         .spawn(move || {
@@ -66,10 +130,7 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
             }
         })
         .expect("worker thread");
-    Worker {
-        jobs: job_tx,
-        msgs: msg_rx,
-    }
+    worker
 }
 
 async fn run_job(job: Job, send: &(dyn Fn(Msg) + Sync)) {

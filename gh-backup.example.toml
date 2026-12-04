@@ -28,3 +28,7 @@ frozen = true   # still checked, but its backup is kept as it is (never updated)
 [monitor]
 interval_secs      = 3600   # how often `gh-backup daemon` checks and backs up
 recheck_delay_secs = 60     # confirm a repo is really down before alerting
+
+[gui]
+auto_run       = false  # desktop app: start with "Back up automatically" on
+check_on_start = true   # desktop app: check every repo's status when it opens

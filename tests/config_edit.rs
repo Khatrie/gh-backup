@@ -65,3 +65,61 @@ fn bad_link_is_refused() {
     assert!(config::add_repo(&p, "https://gitlab.com/a/b").is_err());
     assert_eq!(config::load(Some(&p)).unwrap().0.repos.len(), 1);
 }
+
+#[test]
+fn settings_round_trip_and_keep_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = write(&dir, EXISTING);
+    let s = config::Settings {
+        github_token: "ghp_abc".into(),
+        discord_bot_token: " bot.tok ".into(),
+        discord_channel_id: "999".into(),
+        discord_mention: String::new(),
+        interval_secs: 1800,
+        recheck_delay_secs: 30,
+        backup_dir: "E:/gh".into(),
+        auto_run: true,
+        check_on_start: false,
+    };
+    config::save_settings(&p, &s).unwrap();
+    let (cfg, _) = config::load(Some(&p)).unwrap();
+    let back = config::Settings::from_config(&cfg);
+    assert_eq!(back.github_token, "ghp_abc");
+    assert_eq!(back.discord_bot_token, "bot.tok");
+    assert_eq!(back.discord_channel_id, "999");
+    assert_eq!(back.interval_secs, 1800);
+    assert_eq!(back.recheck_delay_secs, 30);
+    assert_eq!(back.backup_dir, "E:/gh");
+    assert!(back.auto_run && !back.check_on_start);
+    assert_eq!(cfg.repos.len(), 1);
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(text.contains("# the main site"));
+
+    // Clearing a value removes it from the file.
+    config::save_settings(
+        &p,
+        &config::Settings {
+            github_token: String::new(),
+            ..s
+        },
+    )
+    .unwrap();
+    let (cfg, _) = config::load(Some(&p)).unwrap();
+    assert!(cfg.github.token.is_none());
+}
+
+#[test]
+fn settings_create_the_file_when_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("gh-backup.toml");
+    let s = config::Settings {
+        github_token: "t".into(),
+        interval_secs: 3600,
+        ..Default::default()
+    };
+    config::save_settings(&p, &s).unwrap();
+    assert_eq!(
+        config::load(Some(&p)).unwrap().0.github.token.as_deref(),
+        Some("t")
+    );
+}
