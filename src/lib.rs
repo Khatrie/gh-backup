@@ -12,6 +12,7 @@ pub mod incremental;
 pub mod log;
 pub mod monitor;
 pub mod releases;
+pub mod relocate;
 pub mod repo_ref;
 pub mod restore;
 pub mod runner;

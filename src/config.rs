@@ -254,6 +254,23 @@ pub fn remove_repo(path: &Path, repo: &RepoRef) -> Result<bool> {
     Ok(removed)
 }
 
+/// Points a listed repo at a new link, keeping its other settings (such as
+/// `frozen`). Returns false if `old` isn't listed. Fails if `new` is already
+/// listed as a different entry.
+pub fn set_repo_url(path: &Path, old: &RepoRef, new: &RepoRef) -> Result<bool> {
+    let mut doc = read_doc(path)?;
+    let repos = repos_table(&mut doc)?;
+    if old.key() != new.key() && repos.iter().any(|t| same_repo(t, new)) {
+        anyhow::bail!("{new} is already in the list");
+    }
+    let Some(t) = repos.iter_mut().find(|t| same_repo(t, old)) else {
+        return Ok(false);
+    };
+    t.insert("url", toml_edit::value(new.web_url()));
+    write_doc(path, &doc)?;
+    Ok(true)
+}
+
 /// Freezes or unfreezes a repo in the config file.
 pub fn set_frozen(path: &Path, repo: &RepoRef, frozen: bool) -> Result<()> {
     let mut doc = read_doc(path)?;

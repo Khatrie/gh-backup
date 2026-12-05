@@ -76,6 +76,8 @@ struct App {
     filter: String,
     confirm_remove: Option<RepoRef>,
     remove_files_too: bool,
+    /// Open "Change link" window, if any.
+    change_link: Option<ChangeLinkForm>,
     auto_run: bool,
     next_auto: Instant,
     /// Open Settings window, if any.
@@ -100,6 +102,7 @@ impl App {
             filter: String::new(),
             confirm_remove: None,
             remove_files_too: false,
+            change_link: None,
             auto_run: false,
             next_auto: Instant::now(),
             settings: None,
@@ -231,6 +234,62 @@ impl App {
                 self.reload();
             }
             Err(e) => self.error(format!("Couldn't remove {repo}: {e:#}")),
+        }
+    }
+
+    fn change_link(&mut self, repo: &RepoRef, new_url: &str, check_history: bool) -> bool {
+        match gh_backup::relocate::change_source(
+            &self.snap.config_path,
+            &self.snap.backup_dir,
+            repo,
+            new_url,
+            check_history,
+        ) {
+            Ok(c) => {
+                let mut msg = format!("{} now backs up from {}", c.old, c.new.web_url());
+                if c.renamed {
+                    msg.push_str(&format!(
+                        " (backup folder renamed to {})",
+                        c.folder.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                }
+                self.info(msg);
+                let (old_key, new_key) = (c.old.key(), c.new.key());
+                self.failed.remove(&old_key);
+                if self.selected.as_deref() == Some(&old_key) {
+                    self.selected = Some(new_key);
+                }
+                self.reload();
+                let frozen = self
+                    .snap
+                    .rows
+                    .iter()
+                    .any(|r| r.key() == c.new.key() && r.frozen);
+                if frozen {
+                    self.info(format!(
+                        "{} is frozen, so its backup stays as it is until you unfreeze it",
+                        c.new
+                    ));
+                    self.check_one(c.new);
+                } else {
+                    if c.had_backup {
+                        self.info(format!(
+                            "Updating {} from the new link: only what's new is downloaded",
+                            c.new
+                        ));
+                    }
+                    self.check_one(c.new.clone());
+                    self.backup_one(c.new);
+                }
+                true
+            }
+            Err(e) => {
+                self.error(format!("Couldn't change the link of {repo}: {e:#}"));
+                if let Some(f) = &mut self.change_link {
+                    f.error = Some(format!("{e:#}"));
+                }
+                false
+            }
         }
     }
 
@@ -420,6 +479,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.repo_table(ui));
 
         self.remove_dialog(ui.ctx());
+        self.change_link_dialog(ui.ctx());
         self.settings_dialog(ui.ctx());
     }
 }
@@ -833,6 +893,14 @@ impl App {
                 self.remove_files_too = false;
                 self.confirm_remove = Some(r);
             }
+            Action::AskChangeLink(r, suggested) => {
+                self.change_link = Some(ChangeLinkForm {
+                    text: suggested.unwrap_or_default(),
+                    repo: r,
+                    check_history: true,
+                    error: None,
+                });
+            }
         }
     }
 
@@ -877,6 +945,18 @@ impl App {
             }
             if let Some(k) = &row.known {
                 ui.label(k.status.describe());
+                if let gh_backup::monitor::RepoStatus::Moved { to } = &k.status {
+                    let new_link = format!("{}/{}", row.repo.base_url(), to);
+                    if ui
+                        .add_enabled(busy.is_none(), egui::Button::new("🔗 Use the new link"))
+                        .on_hover_text(format!(
+                            "Back up from {new_link} from now on, keeping the existing backup"
+                        ))
+                        .clicked()
+                    {
+                        actions.push(Action::AskChangeLink(row.repo.clone(), Some(new_link)));
+                    }
+                }
                 kv(
                     ui,
                     "Since",
@@ -1020,6 +1100,16 @@ impl App {
                     actions.push(Action::Export(row.repo.clone()));
                 }
                 if ui
+                    .add_enabled(idle, egui::Button::new("🔗 Change link…"))
+                    .on_hover_text(
+                        "The repo moved to a new address? Point this backup at it. The existing \
+                         backup is kept and the next one only downloads what's new.",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::AskChangeLink(row.repo.clone(), None));
+                }
+                if ui
                     .add_enabled(
                         idle,
                         egui::Button::new(RichText::new("🗑 Remove").color(RED)),
@@ -1139,6 +1229,144 @@ impl App {
     }
 }
 
+/// The "Change link" window's state.
+struct ChangeLinkForm {
+    repo: RepoRef,
+    text: String,
+    check_history: bool,
+    error: Option<String>,
+}
+
+impl App {
+    fn change_link_dialog(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.change_link.as_mut() else {
+            return;
+        };
+        let repo = form.repo.clone();
+        let backup_dir = self.snap.backup_dir.clone();
+        let has_backup = backup_dir
+            .join(repo.dir_name())
+            .join("manifest.json")
+            .exists();
+        let mut close = false;
+        let mut confirm = false;
+        let resp = egui::Modal::new(Id::unique("change-link")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.heading(format!("Change the link of {repo}"));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Now:").color(muted(ui)));
+                ui.label(RichText::new(repo.web_url()).monospace());
+            });
+            ui.add_space(4.0);
+            ui.label("New link:");
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut form.text)
+                    .hint_text("https://host/owner/repo")
+                    .desired_width(f32::INFINITY),
+            );
+            if edit.changed() {
+                form.error = None;
+            }
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let parsed = (!form.text.trim().is_empty()).then(|| RepoRef::parse(&form.text));
+            let mut valid = false;
+            match &parsed {
+                Some(Ok(new)) if new.key() == repo.key() && new.web_url() == repo.web_url() => {
+                    ui.label(RichText::new("That's the link it already uses.").color(muted(ui)));
+                    // Still allowed: lets the history check be turned off
+                    // after it stopped a backup.
+                    valid = has_backup;
+                }
+                Some(Ok(new)) => {
+                    valid = true;
+                    let mut what = format!("Will back up {new}");
+                    if new.host != repo.host {
+                        what.push_str(&format!(" (moved from {} to {})", repo.host, new.host));
+                    }
+                    ui.label(RichText::new(what).color(GREEN));
+                    if has_backup && new.dir_name() != repo.dir_name() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Its backup folder will be renamed to {}",
+                                new.dir_name()
+                            ))
+                            .small()
+                            .color(muted(ui)),
+                        );
+                    }
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(format!("{e:#}")).color(RED));
+                }
+                None => {}
+            }
+            ui.add_space(6.0);
+            if has_backup {
+                ui.label(
+                    RichText::new(
+                        "The existing backup is kept and reused: the next backup only downloads \
+                         new commits, and pull requests and release files that haven't changed \
+                         are copied from it.",
+                    )
+                    .small()
+                    .color(muted(ui)),
+                );
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut form.check_history,
+                    "Make sure the new link has the same history (recommended)",
+                );
+                ui.label(
+                    RichText::new(if form.check_history {
+                        "If the new link turns out to be a different repository, the next backup \
+                         stops and your current backup is left untouched."
+                    } else {
+                        "Only turn this off if the repo's history was rewritten on purpose: the \
+                         next backup will replace the current one with whatever the new link has."
+                    })
+                    .small()
+                    .color(if form.check_history { muted(ui) } else { AMBER }),
+                );
+            } else {
+                ui.label(
+                    RichText::new("There's no backup on disk yet, so this only changes the link.")
+                        .small()
+                        .color(muted(ui)),
+                );
+            }
+            if let Some(e) = &form.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(e).color(RED));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(valid, egui::Button::new("Change link"))
+                    .clicked()
+                    || (enter && valid)
+                {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if confirm {
+            let (text, check) = (form.text.trim().to_string(), form.check_history);
+            if self.change_link(&repo, &text, check) {
+                self.change_link = None;
+            }
+        } else if close {
+            self.change_link = None;
+        }
+    }
+}
+
 const FREEZE_HELP: &str = "Frozen repos keep their current backup exactly as it is: they are still checked \
 (and you still get a Discord alert if they go down), but never backed up again until you unfreeze them.";
 
@@ -1149,6 +1377,8 @@ enum Action {
     Freeze(RepoRef, bool),
     Open(PathBuf),
     AskRemove(RepoRef),
+    /// Open "Change link", optionally with a link filled in.
+    AskChangeLink(RepoRef, Option<String>),
     Export(RepoRef),
 }
 

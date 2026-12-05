@@ -67,6 +67,18 @@ enum Command {
         #[arg(long = "file")]
         file: Option<PathBuf>,
     },
+    /// The repo moved to a new link: point its existing backup at the new one, so
+    /// the next backup only downloads what's new instead of starting over
+    ChangeSource {
+        /// The repo's current link (as listed in the config), or its backup folder name
+        from: String,
+        /// The new link
+        to: String,
+        /// Don't check that the new link has the same history (for a repo whose
+        /// history was rewritten on purpose)
+        #[arg(long)]
+        no_history_check: bool,
+    },
     /// Post a test message to the Discord channel from the config
     DiscordTest,
 }
@@ -151,6 +163,61 @@ async fn real_main() -> Result<ExitCode> {
         }
         Command::List => {
             list_backups(&backup_dir);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ChangeSource {
+            from,
+            to,
+            no_history_check,
+        } => {
+            let old = match RepoRef::parse(&from) {
+                Ok(r) => r,
+                // A backup folder name: read the link from its manifest.
+                Err(e) => {
+                    let dir = backup_dir.join(&from);
+                    let dir = if dir.is_dir() {
+                        dir
+                    } else {
+                        PathBuf::from(&from)
+                    };
+                    match backup::read_manifest(&dir)
+                        .ok()
+                        .and_then(|m| m["source"].as_str().map(str::to_string))
+                    {
+                        Some(src) => RepoRef::parse(&src)?,
+                        None => return Err(e),
+                    }
+                }
+            };
+            let write_to = config::write_path(cli.config.as_deref());
+            let c = gh_backup::relocate::change_source(
+                &write_to,
+                &backup_dir,
+                &old,
+                &to,
+                !no_history_check,
+            )?;
+            println!("{} now backs up from {}", c.old, c.new.web_url());
+            if c.in_config {
+                println!("  updated {}", write_to.display());
+            } else {
+                println!("  (it isn't in the config's list; only its backup folder was updated)");
+            }
+            if c.renamed {
+                println!("  backup folder renamed to {}", c.folder.display());
+            }
+            if c.had_backup {
+                println!(
+                    "  the next backup reuses what's already saved and only downloads what's new{}",
+                    if no_history_check {
+                        ""
+                    } else {
+                        "; it first checks the new link has the same history"
+                    }
+                );
+            } else {
+                println!("  there was no backup on disk yet; the next backup is a full one");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::DiscordTest => {
