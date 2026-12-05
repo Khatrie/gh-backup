@@ -153,6 +153,7 @@ Other commands:
 gh-backup list                 # what's backed up and when
 gh-backup export <backup folder> [--file out.bundle]   # history as one file
 gh-backup discord-test         # check the Discord bot can post
+gh-backup change-source <old link> <new link> [--no-history-check]   # the repo moved
 gh-backup restore <backup folder> --to https://HOST/NEW_OWNER/NEW_REPO [--pr-branches] [--recreate-prs]
 ```
 
@@ -177,6 +178,21 @@ Lower it if a server starts refusing requests or rate-limiting you.
 Some servers fail to list a pull request's commits or diff (Forgejo can return
 an error 500 on very large ones). gh-backup then rebuilds them from the saved
 history and notes it with a short warning, so the backup still completes.
+
+## When a repo moves
+
+If a repo gets a new address (renamed, transferred, or moved to another host),
+select it in the desktop app and click **Change link…** (or **Use the new link**
+when a check shows it moved), or run `gh-backup change-source <old> <new>`.
+
+The existing backup is kept: its folder is renamed to match the new link, the
+config is updated, and the next backup reuses everything on disk, fetching only
+new commits and changed pull requests and release files. That next backup also
+checks that the new link's history contains the old backup's branches or tags;
+if it doesn't (wrong link, different repo), it stops and leaves the old backup
+alone. If the history was rewritten on purpose, change the link again with the
+check turned off (`--no-history-check`). Earlier links are listed under
+`previous_sources` in `manifest.json`.
 
 ## Backup folder layout
 

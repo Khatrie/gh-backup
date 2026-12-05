@@ -175,6 +175,16 @@ pub fn known_statuses(state_file: &Path) -> Result<BTreeMap<String, Entry>> {
     Ok(load_state(state_file)?.repos)
 }
 
+/// Drops a repo's saved status (after its link changed), so the next check
+/// starts fresh instead of alerting about the old link.
+pub fn forget(state_file: &Path, key: &str) -> Result<()> {
+    let mut state = load_state(state_file)?;
+    if state.repos.remove(&key.to_lowercase()).is_some() {
+        save_state(state_file, &state)?;
+    }
+    Ok(())
+}
+
 pub struct GitHubChecker {
     http: reqwest::Client,
     api_base: String,

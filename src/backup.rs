@@ -61,13 +61,34 @@ pub async fn backup_repo(remote: &Remote, backup_root: &Path) -> Result<Summary>
     }
     let previous_dir = previous.is_some().then_some(final_dir.as_path());
 
+    // The link was changed since the last backup: remember the old history's
+    // branch tips, to make sure the new link really is the same repo.
+    let check_from = previous.as_ref().and_then(crate::relocate::pending_check);
+    let old_tips = match (&check_from, &previous) {
+        (Some(_), Some(m)) => {
+            crate::relocate::old_tips(&final_dir.join(HISTORY), m["default_branch"].as_str())
+        }
+        _ => Vec::new(),
+    };
+
     let partial = backup_root.join(format!(".{}.partial", repo.dir_name()));
     if partial.exists() {
         tokio::fs::remove_dir_all(&partial).await?;
     }
     tokio::fs::create_dir_all(&partial).await?;
 
-    let result = build_backup(remote, &survey, &fingerprint, previous_dir, &partial).await;
+    let mut result = build_backup(remote, &survey, &fingerprint, previous_dir, &partial).await;
+    if result.is_ok()
+        && let Some(from) = &check_from
+        && !crate::relocate::history_continues(&partial.join(HISTORY), &old_tips).await?
+    {
+        result = Err(anyhow::anyhow!(
+            "the new link's history doesn't contain any branch or tag from the existing backup \
+             (made from {from}), so it looks like a different repository. Nothing was replaced. \
+             If the history really was rewritten, change the link again with the history check \
+             turned off"
+        ));
+    }
     match result {
         Ok(summary) => {
             swap_into_place(&partial, &final_dir).await?;
@@ -212,6 +233,14 @@ async fn build_backup(
         "warnings": warnings,
         "fingerprint": fingerprint,
     });
+    let mut manifest = manifest;
+    let earlier = previous
+        .and_then(|p| read_manifest(p).ok())
+        .map(|m| crate::relocate::previous_sources(&m))
+        .unwrap_or_default();
+    if !earlier.is_empty() {
+        manifest["previous_sources"] = json!(earlier);
+    }
     write_json(&dir.join("manifest.json"), &manifest).await?;
     tokio::fs::write(
         dir.join("RESTORE.md"),
